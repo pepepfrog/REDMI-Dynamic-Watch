@@ -1,7 +1,6 @@
 
 package tw.redmi.dynamicwatch
 
-import androidx.activity.ComponentActivity
 import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -10,213 +9,354 @@ import android.graphics.Movie
 import android.graphics.Paint
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.max
-import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
+
     private lateinit var preview: GifPreviewView
     private lateinit var status: TextView
+    private lateinit var timeLabel: TextView
+    private lateinit var timeline: SeekBar
+    private lateinit var playButton: Button
     private lateinit var speedLabel: TextView
-    private var gifBytes: ByteArray? = null
-    private var speed = 1f
+    private lateinit var exportButton: Button
+    private lateinit var batchButton: Button
 
-    private val pickGif = registerForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) loadGif(uri)
-    }
+    private var gifBytes: ByteArray? = null
+    private var durationMs = 1000
+    private var speed = 1f
+    private var isDraggingTimeline = false
+
+    private val openGif =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri != null) {
+                loadGif(uri)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val pad = (16 * resources.displayMetrics.density).toInt()
+        buildInterface()
+        setControlsEnabled(false)
+    }
+
+    private fun buildInterface() {
+        val scroll = ScrollView(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-            setBackgroundColor(Color.rgb(15, 18, 25))
+            setPadding(dp(16), dp(16), dp(16), dp(24))
         }
+
+        scroll.addView(root)
+        setContentView(scroll)
 
         val title = TextView(this).apply {
             text = "REDMI Dynamic Watch"
-            textSize = 23f
-            setTextColor(Color.WHITE)
+            textSize = 24f
+            setTextColor(Color.BLACK)
             gravity = Gravity.CENTER
         }
-        root.addView(title, LinearLayout.LayoutParams(-1, -2))
+        root.addView(title, matchWrap())
 
         val subtitle = TextView(this).apply {
-            text = "GIF 匯入 · 動畫預覽 · 410 × 502 影格轉換"
-            textSize = 13f
-            setTextColor(Color.LTGRAY)
+            text = "GIF 動態桌布製作工具 1.1.0"
+            textSize = 14f
             gravity = Gravity.CENTER
-            setPadding(0, pad / 2, 0, pad)
+            setTextColor(Color.DKGRAY)
         }
-        root.addView(subtitle)
+        root.addView(subtitle, matchWrap())
 
         preview = GifPreviewView(this)
-        val previewParams = LinearLayout.LayoutParams(-1, 0, 1f)
-        previewParams.gravity = Gravity.CENTER
-        root.addView(preview, previewParams)
+        root.addView(
+            preview,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(270)
+            ).apply {
+                topMargin = dp(16)
+                bottomMargin = dp(12)
+            }
+        )
 
         status = TextView(this).apply {
-            text = "尚未匯入 GIF"
+            text = "請先匯入 GIF 檔案"
             textSize = 14f
-            setTextColor(Color.WHITE)
-            setPadding(0, pad, 0, pad / 2)
+            setTextColor(Color.DKGRAY)
+            gravity = Gravity.CENTER
         }
-        root.addView(status)
+        root.addView(status, matchWrap())
 
-        speedLabel = TextView(this).apply {
-            text = "播放速度：1.0×"
-            setTextColor(Color.WHITE)
+        timeLabel = TextView(this).apply {
+            text = "時間：00:00 / 00:00"
             textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.BLACK)
         }
-        root.addView(speedLabel)
+        root.addView(timeLabel, matchWrap())
 
-        val speedBar = SeekBar(this).apply {
-            max = 19
-            progress = 9
+        timeline = SeekBar(this).apply {
+            max = 1000
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(
                     seekBar: SeekBar?,
                     progress: Int,
                     fromUser: Boolean
                 ) {
-                    speed = (progress + 1) / 10f
+                    if (fromUser) {
+                        val target = durationMs * progress / 1000
+                        preview.seekTo(target)
+                        updateTimeLabel(target)
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    isDraggingTimeline = true
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    isDraggingTimeline = false
+                }
+            })
+        }
+        root.addView(timeline, matchWrap())
+
+        playButton = Button(this).apply {
+            text = "播放"
+            setOnClickListener {
+                if (preview.isPlaying) {
+                    preview.pause()
+                    text = "播放"
+                } else {
+                    preview.play()
+                    text = "暫停"
+                }
+            }
+        }
+        root.addView(playButton, matchWrap())
+
+        speedLabel = TextView(this).apply {
+            text = "播放速度：1.0x"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.BLACK)
+        }
+        root.addView(speedLabel, matchWrap())
+
+        val speedBar = SeekBar(this).apply {
+            max = 200
+            progress = 100
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+                    val value = max(10, progress) / 100f
+                    speed = value
+                    preview.setPlaybackSpeed(value)
                     speedLabel.text =
-                        "播放速度：${"%.1f".format(speed)}×"
-                    preview.playbackSpeed = speed
+                        "播放速度：${String.format(Locale.US, "%.1f", value)}x"
                 }
 
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
-        root.addView(speedBar)
+        root.addView(speedBar, matchWrap())
 
         val importButton = Button(this).apply {
             text = "匯入 GIF"
             setOnClickListener {
-                pickGif.launch(arrayOf("image/gif"))
+                openGif.launch(arrayOf("image/gif", "image/*"))
             }
         }
-        root.addView(importButton, LinearLayout.LayoutParams(-1, -2))
+        root.addView(importButton, matchWrap())
 
-        val exportButton = Button(this).apply {
-            text = "匯出 410 × 502 PNG 影格"
-            isEnabled = false
-            setOnClickListener { exportFrames() }
+        exportButton = Button(this).apply {
+            text = "匯出目前選取畫格 PNG"
+            setOnClickListener {
+                exportSelectedFrame()
+            }
         }
-        root.addView(exportButton, LinearLayout.LayoutParams(-1, -2))
+        root.addView(exportButton, matchWrap())
 
-        preview.onGifReady = { movie ->
-            status.text =
-                "已載入：${movie.width()} × ${movie.height()} · ${max(1, movie.duration())} ms"
-            exportButton.isEnabled = true
+        batchButton = Button(this).apply {
+            text = "批次匯出 PNG（最多 120 張）"
+            setOnClickListener {
+                exportFrames()
+            }
         }
+        root.addView(batchButton, matchWrap())
 
-        setContentView(root)
+        preview.onTimeChanged = { time ->
+            if (!isDraggingTimeline) {
+                val progress =
+                    (time.toFloat() / durationMs * 1000).toInt().coerceIn(0, 1000)
+                timeline.progress = progress
+                updateTimeLabel(time)
+            }
+        }
     }
 
     private fun loadGif(uri: Uri) {
         try {
             val bytes = contentResolver.openInputStream(uri)?.use {
                 it.readBytes()
-            } ?: throw IllegalStateException("無法讀取檔案")
+            } ?: throw Exception("無法讀取檔案")
 
             val movie = Movie.decodeByteArray(bytes, 0, bytes.size)
-                ?: throw IllegalArgumentException("無法解析此 GIF")
+                ?: throw Exception("無法解碼 GIF")
+
+            if (movie.width() <= 0 || movie.height() <= 0) {
+                throw Exception("GIF 尺寸無效")
+            }
 
             gifBytes = bytes
-            preview.setMovie(movie)
+            durationMs = max(1, movie.duration())
+            preview.setGif(bytes)
+            preview.setPlaybackSpeed(speed)
+            preview.play()
+
+            timeline.progress = 0
+            playButton.text = "暫停"
             status.text =
-                "GIF 已載入：${movie.width()} × ${movie.height()}"
+                "GIF 已載入：${movie.width()} × ${movie.height()}，${durationMs} ms"
+
+            updateTimeLabel(0)
+            setControlsEnabled(true)
+
         } catch (e: Exception) {
-            Toast.makeText(
-                this,
-                "匯入失敗：${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
+            status.text = "載入失敗：${e.message}"
+            Toast.makeText(this, "GIF 載入失敗", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun setControlsEnabled(enabled: Boolean) {
+        playButton.isEnabled = enabled
+        timeline.isEnabled = enabled
+        exportButton.isEnabled = enabled
+        batchButton.isEnabled = enabled
+    }
+
+    private fun updateTimeLabel(time: Int) {
+        timeLabel.text =
+            "時間：${formatTime(time)} / ${formatTime(durationMs)}"
+    }
+
+    private fun formatTime(ms: Int): String {
+        val seconds = ms / 1000
+        val millis = ms % 1000
+        return String.format(
+            Locale.US,
+            "%02d:%02d.%03d",
+            seconds / 60,
+            seconds % 60,
+            millis
+        )
+    }
+
+    private fun exportSelectedFrame() {
+        val bytes = gifBytes ?: return
+        val selectedTime = preview.currentTimeMs
+
+        status.text = "正在匯出選取畫格……"
+        setControlsEnabled(false)
+
+        Thread {
+            var success = false
+            try {
+                val movie = Movie.decodeByteArray(bytes, 0, bytes.size)
+                    ?: throw Exception("GIF 解碼失敗")
+
+                movie.setTime(selectedTime)
+                val bitmap = renderFrame(movie)
+
+                try {
+                    val filename = "RDW_selected_${timestamp()}.png"
+                    success = saveBitmap(bitmap, filename)
+                } finally {
+                    bitmap.recycle()
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+
+            runOnUiThread {
+                setControlsEnabled(true)
+                status.text = if (success) {
+                    "單張 PNG 匯出成功！位置：Pictures/REDMI-Dynamic-Watch"
+                } else {
+                    "匯出失敗，請再試一次"
+                }
+            }
+        }.start()
     }
 
     private fun exportFrames() {
         val bytes = gifBytes ?: return
-        val movie = Movie.decodeByteArray(bytes, 0, bytes.size) ?: return
-        val duration = max(100, movie.duration())
-        val stepMs = 100L
-        val frameCount = min(
-            120,
-            max(1, (duration / stepMs).toInt())
-        )
 
-        var saved = 0
+        preview.pause()
+        playButton.text = "播放"
+        status.text = "正在批次匯出，請稍候……"
+        setControlsEnabled(false)
 
-        try {
-            for (i in 0 until frameCount) {
-                val time = (i * stepMs).toInt() % duration
-                val bitmap = renderFrame(movie, time, 410, 502)
+        Thread {
+            var exported = 0
+            try {
+                val movie = Movie.decodeByteArray(bytes, 0, bytes.size)
+                    ?: throw Exception("GIF 解碼失敗")
 
-                val values = ContentValues().apply {
-                    put(
-                        MediaStore.Images.Media.DISPLAY_NAME,
-                        "RDW_frame_%03d.png".format(i + 1)
-                    )
-                    put(
-                        MediaStore.Images.Media.MIME_TYPE,
-                        "image/png"
-                    )
-                    put(
-                        MediaStore.Images.Media.RELATIVE_PATH,
-                        "Pictures/REDMI-Dynamic-Watch"
-                    )
+                val duration = max(1, movie.duration())
+                val frameCount = minOf(120, ceil(duration / 100.0).toInt())
+                val prefix = timestamp()
+
+                for (i in 0 until frameCount) {
+                    val time = minOf(i * 100, duration - 1)
+                    movie.setTime(time)
+
+                    val bitmap = renderFrame(movie)
+                    try {
+                        val filename =
+                            "RDW_${prefix}_frame_${String.format(Locale.US, "%03d", i + 1)}.png"
+                        if (saveBitmap(bitmap, filename)) {
+                            exported++
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
                 }
-
-                val uri = contentResolver.insert(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    values
-                ) ?: continue
-
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    bitmap.compress(
-                        Bitmap.CompressFormat.PNG,
-                        100,
-                        out
-                    )
-                }
-
-                bitmap.recycle()
-                saved++
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
 
-            Toast.makeText(
-                this,
-                "完成：已匯出 $saved 張 PNG 影格至 Pictures/REDMI-Dynamic-Watch",
-                Toast.LENGTH_LONG
-            ).show()
-        } catch (e: Exception) {
-            Toast.makeText(
-                this,
-                "匯出失敗：${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
-        }
+            runOnUiThread {
+                setControlsEnabled(true)
+                status.text =
+                    "批次匯出完成：成功 $exported 張 PNG，位置：Pictures/REDMI-Dynamic-Watch"
+            }
+        }.start()
     }
 
-    private fun renderFrame(
-        movie: Movie,
-        timeMs: Int,
-        width: Int,
-        height: Int
-    ): Bitmap {
+    private fun renderFrame(movie: Movie): Bitmap {
+        val width = 410
+        val height = 502
         val bitmap = Bitmap.createBitmap(
             width,
             height,
@@ -225,85 +365,203 @@ class MainActivity : ComponentActivity() {
 
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.BLACK)
-        movie.setTime(timeMs)
 
         val scale = max(
             width.toFloat() / movie.width(),
             height.toFloat() / movie.height()
         )
 
-        val drawW = movie.width() * scale
-        val drawH = movie.height() * scale
-        val left = (width - drawW) / 2f
-        val top = (height - drawH) / 2f
+        val drawWidth = movie.width() * scale
+        val drawHeight = movie.height() * scale
 
         canvas.save()
-        canvas.translate(left, top)
+        canvas.translate(
+            (width - drawWidth) / 2f,
+            (height - drawHeight) / 2f
+        )
         canvas.scale(scale, scale)
-        movie.draw(canvas, 0f, 0f)
+        movie.draw(canvas, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         canvas.restore()
 
         return bitmap
     }
 
-    inner class GifPreviewView(
-        context: android.content.Context
-    ) : View(context) {
-
-        private var movie: Movie? = null
-        private var startedAt = 0L
-        var playbackSpeed = 1f
-        var onGifReady: ((Movie) -> Unit)? = null
-
-        private val paint = Paint(
-            Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG
-        )
-
-        fun setMovie(value: Movie) {
-            movie = value
-            startedAt = SystemClock.uptimeMillis()
-            onGifReady?.invoke(value)
-            invalidate()
+    private fun saveBitmap(bitmap: Bitmap, filename: String): Boolean {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(
+                MediaStore.Images.Media.RELATIVE_PATH,
+                Environment.DIRECTORY_PICTURES + "/REDMI-Dynamic-Watch"
+            )
+            put(MediaStore.Images.Media.IS_PENDING, 1)
         }
 
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            canvas.drawColor(Color.rgb(28, 32, 42))
+        val uri = contentResolver.insert(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            values
+        ) ?: return false
 
-            val m = movie ?: run {
-                paint.color = Color.WHITE
-                paint.textSize = 16f
-                canvas.drawText(
-                    "匯入 GIF 後會在這裡預覽",
-                    24f,
-                    height / 2f,
-                    paint
-                )
-                return
+        return try {
+            val written = contentResolver.openOutputStream(uri)?.use {
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+            } ?: false
+
+            if (!written) {
+                contentResolver.delete(uri, null, null)
+                false
+            } else {
+                val finished = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, finished, null, null)
+                true
             }
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null)
+            false
+        }
+    }
 
-            val duration = max(1, m.duration())
-            val elapsed = (
-                (SystemClock.uptimeMillis() - startedAt) *
-                    playbackSpeed
-            ).toInt()
+    private fun timestamp(): String {
+        return SimpleDateFormat(
+            "yyyyMMdd_HHmmss",
+            Locale.US
+        ).format(Date())
+    }
 
-            m.setTime(elapsed % duration)
+    private fun matchWrap(): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    }
 
-            val scale = min(
-                width.toFloat() / m.width(),
-                height.toFloat() / m.height()
-            )
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
 
-            val x = (width - m.width() * scale) / 2f
-            val y = (height - m.height() * scale) / 2f
+    override fun onPause() {
+        super.onPause()
+        if (::preview.isInitialized) {
+            preview.pause()
+            if (::playButton.isInitialized) {
+                playButton.text = "播放"
+            }
+        }
+    }
+}
 
-            canvas.save()
-            canvas.translate(x, y)
-            canvas.scale(scale, scale)
-            m.draw(canvas, 0f, 0f)
-            canvas.restore()
+class GifPreviewView(context: android.content.Context) : View(context) {
 
+    private var movie: Movie? = null
+    private var durationMs = 1000
+    private var startedAt = 0L
+
+    var currentTimeMs = 0
+        private set
+
+    var isPlaying = false
+        private set
+
+    private var playbackSpeed = 1f
+
+    var onTimeChanged: ((Int) -> Unit)? = null
+
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        isAntiAlias = true
+    }
+
+    init {
+        setBackgroundColor(Color.BLACK)
+    }
+
+    fun setGif(bytes: ByteArray) {
+        movie = Movie.decodeByteArray(bytes, 0, bytes.size)
+        durationMs = max(1, movie?.duration() ?: 1000)
+        currentTimeMs = 0
+        isPlaying = false
+        invalidate()
+    }
+
+    fun setPlaybackSpeed(value: Float) {
+        val safeValue = value.coerceIn(0.1f, 2f)
+        playbackSpeed = safeValue
+
+        if (isPlaying) {
+            startedAt =
+                SystemClock.uptimeMillis() -
+                (currentTimeMs / playbackSpeed).toLong()
+        }
+        invalidate()
+    }
+
+    fun seekTo(timeMs: Int) {
+        currentTimeMs = timeMs.coerceIn(0, durationMs - 1)
+
+        if (isPlaying) {
+            startedAt =
+                SystemClock.uptimeMillis() -
+                (currentTimeMs / playbackSpeed).toLong()
+        }
+
+        movie?.setTime(currentTimeMs)
+        invalidate()
+    }
+
+    fun play() {
+        if (movie == null) return
+
+        if (!isPlaying) {
+            startedAt =
+                SystemClock.uptimeMillis() -
+                (currentTimeMs / playbackSpeed).toLong()
+            isPlaying = true
+            invalidate()
+        }
+    }
+
+    fun pause() {
+        isPlaying = false
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+
+        canvas.drawColor(Color.BLACK)
+
+        val currentMovie = movie ?: return
+
+        if (isPlaying) {
+            val elapsed =
+                ((SystemClock.uptimeMillis() - startedAt) * playbackSpeed).toInt()
+
+            currentTimeMs = elapsed % durationMs
+        }
+
+        currentMovie.setTime(currentTimeMs)
+
+        val scale = max(
+            width.toFloat() / currentMovie.width(),
+            height.toFloat() / currentMovie.height()
+        )
+
+        val drawWidth = currentMovie.width() * scale
+        val drawHeight = currentMovie.height() * scale
+
+        canvas.save()
+        canvas.translate(
+            (width - drawWidth) / 2f,
+            (height - drawHeight) / 2f
+        )
+        canvas.scale(scale, scale)
+        currentMovie.draw(canvas, 0f, 0f, paint)
+        canvas.restore()
+
+        onTimeChanged?.invoke(currentTimeMs)
+
+        if (isPlaying) {
             postInvalidateOnAnimation()
         }
     }
