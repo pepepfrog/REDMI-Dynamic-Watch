@@ -1,6 +1,8 @@
 
 package tw.redmi.dynamicwatch
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -12,6 +14,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import java.io.ByteArrayOutputStream
@@ -23,7 +26,10 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
     private lateinit var statusText: TextView
     private lateinit var importButton: Button
     private lateinit var fileManagerButton: Button
+    private lateinit var copyButton: Button
     private lateinit var previewContainer: LinearLayout
+
+    private var lastFullReport: String = ""
 
     private val maxFileSize = 64L * 1024L * 1024L
 
@@ -105,6 +111,14 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             }
         }
 
+        copyButton = Button(this).apply {
+            text = "複製完整分析報告"
+            isEnabled = false
+            setOnClickListener {
+                copyFullReport()
+            }
+        }
+
         statusText = TextView(this).apply {
             text = "等待匯入檔案"
             textSize = 15f
@@ -129,16 +143,20 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • RGB565 Little / Big Endian 圖片預覽
                 • 原始檔案 HEX / ASCII 診斷
 
+                BIN 深度結構掃描：
+                • V2 / V3 標記搜尋
+                • PNG / JPEG / GIF / ZIP / WEBP 標記
+                • ASCII 可讀文字提取
+                • 連續 00 / FF 區域
+                • RGB565 原始影像尺寸檢查
+                • 預覽區塊偏移候選分析
+
                 BIN 差異分析：
                 • 比較兩個 BIN 檔案
                 • 逐位元組 HEX 比較
                 • 找出不同資料區塊
                 • 統計差異 Bytes 和比例
                 • SHA-256 雜湊比對
-
-                檔案選擇：
-                • Android 系統選檔器
-                • 第三方檔案管理器
 
                 GIF 資源準備：
                 • GIF 影格抽取
@@ -147,6 +165,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • ZIP 資源中間包
 
                 注意：
+                候選偏移不代表已確認的容器規格。
                 RGB565 尺寸吻合不代表格式已完全證實。
                 本工具目前不會向手錶傳送資料。
             """.trimIndent()
@@ -163,6 +182,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         root.addView(fileManagerButton)
         root.addView(assetButton)
         root.addView(diffButton)
+        root.addView(copyButton)
         root.addView(statusText)
         root.addView(previewContainer)
         root.addView(resultText)
@@ -196,15 +216,25 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
 
     private fun analyzeFile(uri: Uri) {
         setImportButtonsEnabled(false)
+        copyButton.isEnabled = false
+
         statusText.text = "正在讀取錶盤檔案……"
         resultText.text = ""
+        lastFullReport = ""
         previewContainer.removeAllViews()
 
         Thread {
             try {
                 val bytes = readLimited(uri)
+
+                // 原有錶盤格式分析
                 val report = WatchfaceFileAnalyzer.analyze(bytes)
 
+                // 新增 BIN 深度結構掃描
+                val binaryReport =
+                    WatchfaceBinaryToolkit.analyze(bytes)
+
+                // 原有 RGB565 預覽
                 val littleBitmap =
                     if (report.format == "疑似 RGB565 原始影像") {
                         WatchfaceFileAnalyzer.decodeRaw565(
@@ -225,37 +255,82 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                         null
                     }
 
+                val fullReport = buildString {
+                    appendLine(formatReport(report))
+                    appendLine()
+                    appendLine()
+                    appendLine(binaryReport)
+                }
+
                 runOnUiThread {
+                    lastFullReport = fullReport
+
                     statusText.text = if (report.recognized) {
                         "檔案分析完成：${report.format}"
                     } else {
-                        "檔案分析完成：無法辨識"
+                        "檔案分析完成：未辨識格式，已完成深度掃描"
                     }
 
-                    resultText.text = formatReport(report)
+                    resultText.text = fullReport
 
                     if (littleBitmap != null && bigBitmap != null) {
                         addPreview(
                             "RGB565 Little Endian（低位元組在前）",
                             littleBitmap
                         )
+
                         addPreview(
                             "RGB565 Big Endian（高位元組在前）",
                             bigBitmap
                         )
                     }
 
+                    copyButton.isEnabled = true
                     setImportButtonsEnabled(true)
                 }
+
             } catch (e: Exception) {
                 runOnUiThread {
                     statusText.text = "讀取失敗"
+
                     resultText.text =
                         "無法分析檔案：${e.message ?: "未知錯誤"}"
+
+                    lastFullReport = resultText.text.toString()
+
+                    copyButton.isEnabled = true
                     setImportButtonsEnabled(true)
                 }
             }
         }.start()
+    }
+
+    private fun copyFullReport() {
+        if (lastFullReport.isBlank()) {
+            Toast.makeText(
+                this,
+                "目前沒有分析報告",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val clipboard = getSystemService(
+            CLIPBOARD_SERVICE
+        ) as ClipboardManager
+
+        clipboard.setPrimaryClip(
+            ClipData.newPlainText(
+                "REDMI Watch BIN Analysis",
+                lastFullReport
+            )
+        )
+
+        Toast.makeText(
+            this,
+            "完整分析報告已複製",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun addPreview(label: String, bitmap: Bitmap) {
@@ -273,6 +348,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         }
 
         previewContainer.addView(title)
+
         previewContainer.addView(
             image,
             LinearLayout.LayoutParams(
@@ -293,6 +369,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
 
             while (true) {
                 val count = stream.read(buffer)
+
                 if (count < 0) break
                 if (count == 0) continue
 
@@ -325,16 +402,23 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             "未取得"
         }
 
-        val offset = report.previewOffset?.toString() ?: "未取得"
+        val offset =
+            report.previewOffset?.toString() ?: "未取得"
+
         val dataSize = report.previewDataSize?.let {
             if (it > 0L) "$it bytes" else "未取得"
         } ?: "未取得"
 
         return buildString {
-            appendLine("分析結果")
+            appendLine("錶盤格式分析結果")
             appendLine("────────────────────")
             appendLine("容器格式：${report.format}")
-            appendLine("標頭辨識：${if (report.recognized) "成功／候選格式" else "失敗"}")
+            appendLine(
+                "標頭辨識：${
+                    if (report.recognized) "成功／候選格式"
+                    else "失敗"
+                }"
+            )
             appendLine("檔案大小：${formatBytes(report.fileSize)}")
             appendLine("錶盤名稱：${report.name ?: "未取得"}")
             appendLine("錶盤 ID：${report.watchfaceId ?: "未取得"}")
@@ -349,6 +433,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             appendLine()
 
             appendLine("檢查備註")
+
             if (report.notes.isEmpty()) {
                 appendLine("沒有額外備註。")
             } else {
@@ -379,6 +464,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
 
     private fun formatBytes(bytes: Long): String {
         val mb = bytes / (1024.0 * 1024.0)
+
         return String.format(
             java.util.Locale.US,
             "%.2f MB (%d bytes)",
@@ -388,6 +474,8 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
     }
 
     private fun dp(value: Int): Int {
-        return (value * resources.displayMetrics.density).toInt()
+        return (
+            value * resources.displayMetrics.density
+        ).toInt()
     }
 }
