@@ -28,7 +28,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-            - name: Set up Android SDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
@@ -87,12 +87,14 @@ jobs:
               val encrypted: Boolean,
               val wireBodySize: Int
           )"""
+
           transport, count = re.subn(
               data_class_pattern,
               data_class_replacement,
               transport,
               count=1
           )
+
           if count != 1:
               sys.exit(f"DataMessage class: expected 1 match, got {count}")
 
@@ -108,6 +110,7 @@ jobs:
           decoder_start = transport.find(
               "fun decodeDataMessage(packet: Packet): DataMessage {"
           )
+
           if decoder_start < 0:
               sys.exit("Could not find decodeDataMessage()")
 
@@ -115,6 +118,7 @@ jobs:
               "private fun sendTrackedDataPacket",
               decoder_start
           )
+
           if decoder_end < 0:
               sys.exit("Could not find sendTrackedDataPacket() after decoder")
 
@@ -122,6 +126,7 @@ jobs:
               if (packet.type != PACKET_DATA) {
                   throw IOException("Packet is not V2 DATA")
               }
+
               if (packet.payload.size < 2) {
                   throw IOException("V2 DATA payload is too short")
               }
@@ -158,6 +163,7 @@ jobs:
           }
 
           """
+
           transport = (
               transport[:decoder_start]
               + new_decoder
@@ -169,12 +175,15 @@ jobs:
 
           # 5. Add NACK diagnostic handling to the main packet read loop.
           read_loop_start = manager.find("fun readLoop")
+
           if read_loop_start < 0:
               read_loop_start = manager.find("private fun readLoop")
+
           if read_loop_start < 0:
               sys.exit("Could not find readLoop()")
 
           read_loop_text = manager[read_loop_start:]
+
           nack_branch = """XiaomiV2Transport.PACKET_NACK -> {
                           postStatus("收到 V2 NACK，Sequence=${packet.sequence}。")
                       }
@@ -182,13 +191,16 @@ jobs:
 
           if "XiaomiV2Transport.PACKET_NACK ->" not in read_loop_text:
               ack_case = "XiaomiV2Transport.PACKET_ACK -> {"
+
               if read_loop_text.count(ack_case) != 1:
                   sys.exit("Could not uniquely locate ACK branch in readLoop()")
+
               read_loop_text = read_loop_text.replace(
                   ack_case,
                   nack_branch + ack_case,
                   1
               )
+
               manager = manager[:read_loop_start] + read_loop_text
 
           # 6. Expand DATA diagnostic output.
@@ -225,7 +237,7 @@ jobs:
         run: |
           git diff --check
           grep -n "PACKET_NACK" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
-          grep -n "rawChannel\\|wireBodySize\\|DecodedBytes" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+          grep -n "rawChannel\|wireBodySize\|DecodedBytes" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
 
       - name: Build APK
         run: gradle --no-daemon assembleDebug
@@ -236,6 +248,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
           git add app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+
           if git diff --cached --quiet; then
             echo "No source changes to commit."
           else
