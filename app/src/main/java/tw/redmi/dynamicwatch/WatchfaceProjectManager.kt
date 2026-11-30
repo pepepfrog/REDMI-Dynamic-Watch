@@ -141,9 +141,6 @@ class WatchfaceProjectManager(
 
     /**
      * 匯入 ZIP 專案。
-     *
-     * 目前只接受 ZIP 格式。
-     * 不會把任意副檔名直接當成有效專案。
      */
     fun importProject(
         sourceFile: File
@@ -169,7 +166,7 @@ class WatchfaceProjectManager(
             return failure("匯入檔案超過 100 MB 限制。")
         }
 
-        // 先確認來源確實是可讀取的 ZIP。
+        // 確認來源確實是有效 ZIP，且包含必要檔案。
         try {
             ZipFile(sourceFile).use { zip ->
                 if (zip.getEntry("project.json") == null ||
@@ -182,52 +179,70 @@ class WatchfaceProjectManager(
             return failure("匯入檔案不是有效的 ZIP。")
         }
 
-        // 先複製到暫存檔，避免無效檔案留在專案資料夾。
-        val temporaryFile = File(
-            projectDirectory,
-            "import_${System.currentTimeMillis()}.tmp"
-        )
+        // 建立唯一暫存檔，副檔名必須是 .zip。
+        val temporaryFile = try {
+            File.createTempFile(
+                "import_",
+                ".zip",
+                projectDirectory
+            )
+        } catch (e: Exception) {
+            return failure(
+                "無法建立匯入暫存檔：" +
+                    (e.message ?: "未知錯誤")
+            )
+        }
+
+        var destination: File? = null
 
         try {
+            // 複製來源檔案。
             FileInputStream(sourceFile).use { input ->
                 FileOutputStream(temporaryFile).use { output ->
                     input.copyTo(output)
+                    output.fd.sync()
                 }
             }
 
+            // 再次檢查暫存檔大小。
+            if (temporaryFile.length() <= 0L ||
+                temporaryFile.length() > MAX_IMPORT_SIZE
+            ) {
+                return failure("暫存檔大小不正確。")
+            }
+
+            // 驗證專案內容。
             val validation = validator.validate(temporaryFile)
 
             if (!validation.valid) {
-                temporaryFile.delete()
-
                 return failure(
                     "專案驗證失敗：" +
                         validation.errors.joinToString("；")
                 )
             }
 
-            val destination = createUniqueFile(
-                validation.projectName.ifBlank {
-                    sourceFile.nameWithoutExtension
-                }
-            )
+            // 產生正式專案檔名。
+            val projectName = validation.projectName.ifBlank {
+                sourceFile.nameWithoutExtension
+            }
 
+            destination = createUniqueFile(projectName)
+
+            // 優先使用重新命名，失敗時改用複製。
             if (!temporaryFile.renameTo(destination)) {
                 FileInputStream(temporaryFile).use { input ->
                     FileOutputStream(destination).use { output ->
                         input.copyTo(output)
+                        output.fd.sync()
                     }
                 }
 
                 temporaryFile.delete()
             }
 
+            // 驗證正式儲存的專案。
             val managed = buildManagedProject(destination)
-
-                ?: run {
-                    destination.delete()
-                    return failure("匯入後無法讀取專案資訊。")
-                }
+                ?: return failure("匯入後無法讀取專案資訊。")
 
             return ManagerResult(
                 success = true,
@@ -236,11 +251,24 @@ class WatchfaceProjectManager(
             )
 
         } catch (e: Exception) {
-            temporaryFile.delete()
-
             return failure(
-                "匯入失敗：${e.message ?: "未知錯誤"}"
+                "匯入失敗：" +
+                    (e.message ?: "未知錯誤")
             )
+
+        } finally {
+            // 清理暫存檔。
+            if (temporaryFile.exists()) {
+                temporaryFile.delete()
+            }
+
+            // 如果正式檔案建立失敗或驗證失敗，清理殘留檔案。
+            if (destination != null &&
+                destination.exists() &&
+                buildManagedProject(destination) == null
+            ) {
+                destination.delete()
+            }
         }
     }
 
