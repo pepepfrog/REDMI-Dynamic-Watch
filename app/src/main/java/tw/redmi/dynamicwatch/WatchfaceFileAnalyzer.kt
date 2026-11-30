@@ -3,7 +3,7 @@ package tw.redmi.dynamicwatch
 
 /**
  * Read-only Xiaomi watchface binary analyzer.
- * Adds raw header, tail and ASCII diagnostics.
+ * Supports V2 / V3 identification and raw binary diagnostics.
  */
 internal object WatchfaceFileAnalyzer {
 
@@ -12,6 +12,7 @@ internal object WatchfaceFileAnalyzer {
     private const val PREVIEW_HEADER_SIZE = 12
     private const val RAW_HEADER_LENGTH = 128
     private const val RAW_TAIL_LENGTH = 64
+    private const val RAW_MIDDLE_LENGTH = 64
 
     data class Report(
         val recognized: Boolean,
@@ -62,13 +63,20 @@ internal object WatchfaceFileAnalyzer {
         }
 
         return base.copy(
-            headerHex = toHex(data, 0, minOf(data.size, RAW_HEADER_LENGTH)),
+            headerHex = toHex(
+                data,
+                0,
+                minOf(data.size, RAW_HEADER_LENGTH)
+            ),
             tailHex = toHex(
                 data,
                 maxOf(0, data.size - RAW_TAIL_LENGTH),
                 data.size
             ),
-            headerAscii = toAscii(data, minOf(data.size, RAW_HEADER_LENGTH))
+            headerAscii = toAscii(
+                data,
+                minOf(data.size, RAW_HEADER_LENGTH)
+            )
         )
     }
 
@@ -333,6 +341,37 @@ internal object WatchfaceFileAnalyzer {
         val headerLength = minOf(data.size, RAW_HEADER_LENGTH)
         val tailStart = maxOf(0, data.size - RAW_TAIL_LENGTH)
 
+        // 計算整個檔案中非零位元組數量
+        val nonZeroCount = data.count {
+            it != 0.toByte()
+        }
+
+        // 找出第一個非零位元組的位置
+        val firstNonZero = data.indexOfFirst {
+            it != 0.toByte()
+        }
+
+        // 擷取檔案正中間的 64 Bytes
+        val middleStart = maxOf(0, data.size / 2 - RAW_MIDDLE_LENGTH / 2)
+        val middleEnd = minOf(
+            data.size,
+            middleStart + RAW_MIDDLE_LENGTH
+        )
+
+        val diagnosticNotes = mutableListOf<String>()
+
+        diagnosticNotes += reason
+        diagnosticNotes += "全檔案非零位元組數：$nonZeroCount / ${data.size}"
+
+        diagnosticNotes += if (firstNonZero >= 0) {
+            "第一個非零位元組位置：0x${firstNonZero.toString(16).uppercase()}"
+        } else {
+            "整個檔案沒有任何非零位元組。"
+        }
+
+        diagnosticNotes += "檔案中段 HEX（位置 $middleStart）："
+        diagnosticNotes += toHex(data, middleStart, middleEnd)
+
         return Report(
             recognized = false,
             format = "未知格式",
@@ -344,7 +383,7 @@ internal object WatchfaceFileAnalyzer {
             previewOffset = null,
             previewDataSize = null,
             compatibility = "無法判斷",
-            notes = listOf(reason),
+            notes = diagnosticNotes,
             headerHex = toHex(data, 0, headerLength),
             tailHex = toHex(data, tailStart, data.size),
             headerAscii = toAscii(data, headerLength)
