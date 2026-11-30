@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 class BluetoothDiagnosticActivity : ComponentActivity() {
 
     private lateinit var resultText: TextView
+
     private lateinit var connectButton: Button
     private lateinit var disconnectButton: Button
     private lateinit var deviceButton: Button
@@ -30,10 +31,12 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         registerForActivityResult(
             ActivityResultContracts.RequestPermission()
         ) { granted ->
+
             if (granted) {
                 pendingAction?.invoke()
             } else {
-                resultText.text = "未授予藍牙權限，無法操作手錶。"
+                resultText.text =
+                    "未授予藍牙權限，無法操作手錶。"
             }
 
             pendingAction = null
@@ -46,6 +49,11 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             object : BluetoothConnectionManager.Listener {
 
                 override fun onStatus(message: String) {
+
+                    if (isFinishing || isDestroyed) {
+                        return
+                    }
+
                     resultText.text =
                         "連線狀態：$message\n\n" +
                         resultText.text
@@ -55,6 +63,11 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     version: Int,
                     response: String
                 ) {
+
+                    if (isFinishing || isDestroyed) {
+                        return
+                    }
+
                     resultText.text =
                         "SPP V2 Session 初始化完成\n\n" +
                         "協定版本：V$version\n\n" +
@@ -64,22 +77,38 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
                     connectButton.isEnabled = false
                     disconnectButton.isEnabled = true
+
+                    deviceButton.isEnabled = false
                 }
 
                 override fun onDisconnected(message: String) {
+
+                    if (isFinishing || isDestroyed) {
+                        return
+                    }
+
                     resultText.text =
                         "連線已結束\n\n$message"
 
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
+
+                    deviceButton.isEnabled = true
                 }
 
                 override fun onError(message: String) {
+
+                    if (isFinishing || isDestroyed) {
+                        return
+                    }
+
                     resultText.text =
                         "藍牙錯誤\n\n$message"
 
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
+
+                    deviceButton.isEnabled = true
                 }
             }
         )
@@ -88,6 +117,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     }
 
     private fun buildInterface() {
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
@@ -99,13 +129,22 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
 
         resultText = TextView(this).apply {
-            text = "等待操作。\n\n目標裝置：REDMI Watch 6 Lite"
+            text =
+                "等待操作。\n\n目標裝置：REDMI Watch 6 Lite"
+
             textSize = 15f
-            setPadding(0, 24, 0, 24)
+
+            setPadding(
+                0,
+                24,
+                0,
+                24
+            )
         }
 
         deviceButton = Button(this).apply {
             text = "讀取已配對裝置"
+
             setOnClickListener {
                 checkPermissionAndRun {
                     showBondedDevices()
@@ -115,6 +154,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         connectButton = Button(this).apply {
             text = "連線並初始化 V2 Session"
+
             setOnClickListener {
                 checkPermissionAndRun {
                     connectToWatch()
@@ -124,11 +164,14 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         disconnectButton = Button(this).apply {
             text = "中斷連線"
+
             isEnabled = false
+
             setOnClickListener {
+
+                isEnabled = false
+
                 connectionManager.disconnect()
-                connectButton.isEnabled = true
-                disconnectButton.isEnabled = false
             }
         }
 
@@ -145,16 +188,23 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         )
     }
 
-    private fun checkPermissionAndRun(action: () -> Unit) {
+    private fun checkPermissionAndRun(
+        action: () -> Unit
+    ) {
+
         if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                != PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(
+                Manifest.permission.BLUETOOTH_CONNECT
+            ) != PackageManager.PERMISSION_GRANTED
         ) {
+
             pendingAction = action
+
             permissionLauncher.launch(
                 Manifest.permission.BLUETOOTH_CONNECT
             )
+
         } else {
             action()
         }
@@ -162,26 +212,46 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
     @SuppressLint("MissingPermission")
     private fun getBluetoothAdapter() =
-        (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        (
+            getSystemService(BLUETOOTH_SERVICE)
+                as BluetoothManager
+        ).adapter
 
     @SuppressLint("MissingPermission")
     private fun findWatchDevice(): BluetoothDevice? {
-        return getBluetoothAdapter()?.bondedDevices?.firstOrNull {
-            val name = it.name ?: ""
 
-            name.contains("6 Lite", true) ||
-                name.contains("M2565W1", true) ||
-                name.contains("REDMI Watch 6 Lite", true)
-        }
+        return getBluetoothAdapter()
+            ?.bondedDevices
+            ?.firstOrNull {
+
+                val name = it.name ?: ""
+
+                name.contains(
+                    "6 Lite",
+                    true
+                ) ||
+                name.contains(
+                    "M2565W1",
+                    true
+                ) ||
+                name.contains(
+                    "REDMI Watch 6 Lite",
+                    true
+                )
+            }
     }
 
     @SuppressLint("MissingPermission")
     private fun showBondedDevices() {
+
         try {
+
             val adapter = getBluetoothAdapter()
 
             if (adapter == null || !adapter.isEnabled) {
-                resultText.text = "請先開啟手機藍牙。"
+                resultText.text =
+                    "請先開啟手機藍牙。"
+
                 return
             }
 
@@ -190,15 +260,21 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             }
 
             resultText.text = if (devices.isEmpty()) {
+
                 "目前沒有已配對裝置。"
+
             } else {
+
                 devices.joinToString("\n\n") {
+
                     "名稱：${it.name ?: "未命名"}\n" +
                     "藍牙類型：${it.type}\n" +
                     "位址：${it.address}"
                 }
             }
+
         } catch (e: Exception) {
+
             resultText.text =
                 "讀取裝置失敗：${e.message}"
         }
@@ -206,31 +282,45 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
     @SuppressLint("MissingPermission")
     private fun connectToWatch() {
+
         val adapter = try {
+
             getBluetoothAdapter()
+
         } catch (e: Exception) {
+
             resultText.text =
                 "取得藍牙介面失敗：${e.message}"
+
             return
         }
 
         if (adapter == null || !adapter.isEnabled) {
-            resultText.text = "請先開啟手機藍牙。"
+
+            resultText.text =
+                "請先開啟手機藍牙。"
+
             return
         }
 
         val device = try {
+
             findWatchDevice()
+
         } catch (e: Exception) {
+
             resultText.text =
                 "讀取手錶資料失敗：${e.message}"
+
             return
         }
 
         if (device == null) {
+
             resultText.text =
                 "找不到已配對的 REDMI Watch 6 Lite。\n\n" +
                 "請確認手錶已透過 Mi Fitness 配對。"
+
             return
         }
 
@@ -250,7 +340,6 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             "5. 維持連線及監聽封包\n" +
             "6. 斷線時最多自動重連 3 次"
 
-        deviceButton.isEnabled = false
         connectionManager.connect(device)
     }
 
