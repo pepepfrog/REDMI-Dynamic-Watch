@@ -13,195 +13,230 @@ permissions:
   contents: write
 
 jobs:
-  diagnostics:
+  patch-and-build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout development branch
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: v1.3-development
+          fetch-depth: 0
 
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: '8.9'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: platform-tools
-
-      - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Patch V2 transport
+      - name: Apply V2 packet diagnostics
+        shell: bash
         run: |
           python3 <<'PY'
           from pathlib import Path
           import re
+          import sys
 
-          root = Path("app/src/main/java/tw/redmi/dynamicwatch")
-          tp = root / "XiaomiV2Transport.kt"
-          mp = root / "BluetoothConnectionManager.kt"
+          transport_path = Path("app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt")
+          manager_path = Path("app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt")
 
-          t = tp.read_text(encoding="utf-8")
-          m = mp.read_text(encoding="utf-8")
+          if not transport_path.exists():
+              sys.exit(f"Missing file: {transport_path}")
+          if not manager_path.exists():
+              sys.exit(f"Missing file: {manager_path}")
 
-          def once(s, old, new, label):
-              n = s.count(old)
-              if n != 1:
-                  raise SystemExit(f"{label}: expected 1, got {n}")
-              print("Applied:", label)
-              return s.replace(old, new, 1)
+          transport = transport_path.read_text(encoding="utf-8")
+          manager = manager_path.read_text(encoding="utf-8")
 
-          t = once(
-              t,
-              "        const val PACKET_ACK = 1",
-              "        const val PACKET_NACK = 0\n"
-              "        const val PACKET_ACK = 1",
-              "NACK constant"
+          def replace_once(source, old, new, label):
+              count = source.count(old)
+              if count != 1:
+                  sys.exit(f"{label}: expected 1 match, got {count}")
+              return source.replace(old, new, 1)
+
+          # 1. Add NACK packet type.
+          if "const val PACKET_NACK" not in transport:
+              transport = replace_once(
+                  transport,
+                  "const val PACKET_ACK = 1",
+                  "const val PACKET_NACK = 0\n    const val PACKET_ACK = 1",
+                  "NACK packet constant"
+              )
+
+          # 2. Extend DataMessage diagnostic fields.
+          data_class_pattern = r"(?s)data class DataMessage\s*\(.*?\n\s*\)"
+          data_class_replacement = """data class DataMessage(
+              val sequence: Int,
+              val rawChannel: Int,
+              val channel: Int,
+              val opcode: Int,
+              val body: ByteArray,
+              val encrypted: Boolean,
+              val wireBodySize: Int
+          )"""
+          transport, count = re.subn(
+              data_class_pattern,
+              data_class_replacement,
+              transport,
+              count=1
           )
+          if count != 1:
+              sys.exit(f"DataMessage class: expected 1 match, got {count}")
 
-          t = once(
-              t,
-              """    data class DataMessage(
-                  val channel: Int,
-                  val opcode: Int,
-                  val body: ByteArray,
-                  val encrypted: Boolean
-              )""",
-              """    data class DataMessage(
-                  val sequence: Int,
-                  val rawChannel: Int,
-                  val channel: Int,
-                  val opcode: Int,
-                  val body: ByteArray,
-                  val encrypted: Boolean,
-                  val wireBodySize: Int
-              )""",
-              "DataMessage fields"
-          )
-
-          t = once(
-              t,
+          # 3. Allow packet type 0 (NACK).
+          transport = replace_once(
+              transport,
               "if (type !in PACKET_ACK..PACKET_DATA)",
               "if (type !in PACKET_NACK..PACKET_DATA)",
-              "NACK frame validation"
+              "Packet type validation"
           )
 
-          start = t.index("    fun decodeDataMessage(")
-          end = t.index("    private fun sendTrackedDataPacket(", start)
+          # 4. Replace the complete data-message decoder.
+          decoder_start = transport.find(
+              "fun decodeDataMessage(packet: Packet): DataMessage {"
+          )
+          if decoder_start < 0:
+              sys.exit("Could not find decodeDataMessage()")
 
-          new_function = """    fun decodeDataMessage(packet: Packet): DataMessage {
-        if (packet.type != PACKET_DATA) {
-            throw IOException("目前封包不是 Data Packet。")
-        }
+          decoder_end = transport.find(
+              "private fun sendTrackedDataPacket",
+              decoder_start
+          )
+          if decoder_end < 0:
+              sys.exit("Could not find sendTrackedDataPacket() after decoder")
 
-        if (packet.payload.size < 2) {
-            throw IOException("V2 Data Payload 長度不足。")
-        }
+          new_decoder = """fun decodeDataMessage(packet: Packet): DataMessage {
+              if (packet.type != PACKET_DATA) {
+                  throw IOException("Packet is not V2 DATA")
+              }
+              if (packet.payload.size < 2) {
+                  throw IOException("V2 DATA payload is too short")
+              }
 
-        val rawChannel = packet.payload[0].toInt() and 0xFF
-        val channel = rawChannel and 0x0F
-        val opcode = packet.payload[1].toInt() and 0xFF
-        val wireBodySize = packet.payload.size - 2
+              val rawChannel = packet.payload[0].toInt() and 0xFF
+              val channel = rawChannel and 0x0F
+              val opcode = packet.payload[1].toInt() and 0xFF
+              val encodedBody = packet.payload.copyOfRange(2, packet.payload.size)
+              val wireBodySize = encodedBody.size
 
-        val body = packet.payload.copyOfRange(
-            2,
-            packet.payload.size
-        )
+              return when (opcode) {
+                  OPCODE_PLAINTEXT -> DataMessage(
+                      sequence = packet.sequence,
+                      rawChannel = rawChannel,
+                      channel = channel,
+                      opcode = opcode,
+                      body = encodedBody,
+                      encrypted = false,
+                      wireBodySize = wireBodySize
+                  )
 
-        return when (opcode) {
-            OPCODE_PLAINTEXT -> DataMessage(
-                sequence = packet.sequence,
-                rawChannel = rawChannel,
-                channel = channel,
-                opcode = opcode,
-                body = body,
-                encrypted = false,
-                wireBodySize = wireBodySize
-            )
+                  OPCODE_ENCRYPTED -> DataMessage(
+                      sequence = packet.sequence,
+                      rawChannel = rawChannel,
+                      channel = channel,
+                      opcode = opcode,
+                      body = authenticator.decryptV2Message(encodedBody),
+                      encrypted = true,
+                      wireBodySize = wireBodySize
+                  )
 
-            OPCODE_ENCRYPTED -> DataMessage(
-                sequence = packet.sequence,
-                rawChannel = rawChannel,
-                channel = channel,
-                opcode = opcode,
-                body = authenticator.decryptV2Message(body),
-                encrypted = true,
-                wireBodySize = wireBodySize
-            )
+                  else -> throw IOException("Unsupported V2 DATA opcode: $opcode")
+              }
+          }
 
-            else -> throw IOException(
-                "不支援的 V2 Data Opcode：$opcode。"
-            )
-        }
-    }
+          """
+          transport = (
+              transport[:decoder_start]
+              + new_decoder
+              + transport[decoder_end:]
+          )
 
-"""
-          t = t[:start] + new_function + t[end:]
+          transport_path.write_text(transport, encoding="utf-8")
+          print("Updated XiaomiV2Transport.kt")
 
-          tp.write_text(t, encoding="utf-8")
-          print("Transport patch complete.")
+          # 5. Add NACK diagnostic handling to the main packet read loop.
+          read_loop_start = manager.find("fun readLoop")
+          if read_loop_start < 0:
+              read_loop_start = manager.find("private fun readLoop")
+          if read_loop_start < 0:
+              sys.exit("Could not find readLoop()")
 
-          start = m.index("            when (packet.type) {", m.index("    private fun readLoop("))
-          branch = """            when (packet.type) {
-                XiaomiV2Transport.PACKET_NACK -> {
-                    postStatus(
-                        "收到 V2 NACK，Sequence=${packet.sequence}。"
-                    )
-                }
+          read_loop_text = manager[read_loop_start:]
+          nack_branch = """XiaomiV2Transport.PACKET_NACK -> {
+                          postStatus("收到 V2 NACK，Sequence=${packet.sequence}。")
+                      }
+                      """
 
-"""
-          m = m[:start] + branch + m[start + len("            when (packet.type) {\n"):]
+          if "XiaomiV2Transport.PACKET_NACK ->" not in read_loop_text:
+              ack_case = "XiaomiV2Transport.PACKET_ACK -> {"
+              if read_loop_text.count(ack_case) != 1:
+                  sys.exit("Could not uniquely locate ACK branch in readLoop()")
+              read_loop_text = read_loop_text.replace(
+                  ack_case,
+                  nack_branch + ack_case,
+                  1
+              )
+              manager = manager[:read_loop_start] + read_loop_text
 
-          old_log = """                    postStatus(
-                        "收到 V2 Data：Channel=${message.channel}，" +
-                            "Opcode=${message.opcode}，" +
-                            "Encrypted=${message.encrypted}，" +
-                            "Bytes=${message.body.size}。"
-                    )"""
+          # 6. Expand DATA diagnostic output.
+          old_log = """postStatus(
+                              "收到 V2 Data：Channel=${message.channel}，" +
+                                  "Opcode=${message.opcode}，" +
+                                  "Encrypted=${message.encrypted}，" +
+                                  "Bytes=${message.body.size}。"
+                          )"""
 
-          new_log = """                    postStatus(
-                        "收到 V2 Data：" +
-                            "Sequence=${message.sequence}，" +
-                            "RawChannel=0x${message.rawChannel.toString(16).uppercase(Locale.ROOT)}，" +
-                            "Channel=${message.channel}，" +
-                            "Opcode=${message.opcode}，" +
-                            "Encrypted=${message.encrypted}，" +
-                            "WireBytes=${message.wireBodySize}，" +
-                            "DecryptedBytes=${message.body.size}。"
-                    )"""
+          new_log = """postStatus(
+                              "收到 V2 Data：Seq=${message.sequence}，" +
+                                  "RawChannel=0x${message.rawChannel.toString(16).uppercase(Locale.ROOT)}，" +
+                                  "Channel=${message.channel}，" +
+                                  "Opcode=${message.opcode}，" +
+                                  "Encrypted=${message.encrypted}，" +
+                                  "WireBytes=${message.wireBodySize}，" +
+                                  "DecodedBytes=${message.body.size}。"
+                          )"""
 
-          m = once(m, old_log, new_log, "Data diagnostic log")
+          if new_log not in manager:
+              manager = replace_once(
+                  manager,
+                  old_log,
+                  new_log,
+                  "DATA diagnostic log"
+              )
 
-          mp.write_text(m, encoding="utf-8")
-          print("Manager patch complete.")
+          manager_path.write_text(manager, encoding="utf-8")
+          print("Updated BluetoothConnectionManager.kt")
           PY
 
-      - name: Verify patch
+      - name: Verify changes
         run: |
-          grep -n "PACKET_NACK" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
-          grep -n "wireBodySize" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
-          grep -n "收到 V2 NACK" app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
-          grep -n "RawChannel=" app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
           git diff --check
+          grep -n "PACKET_NACK" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
+          grep -n "rawChannel\\|wireBodySize\\|DecodedBytes" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
 
       - name: Build APK
         run: gradle --no-daemon assembleDebug
 
-      - name: Commit and push
+      - name: Commit and push source changes
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
           git add app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
-          git commit -m "Add V3 packet diagnostics and NACK support"
-          git push origin HEAD:v1.3-development
+          if git diff --cached --quiet; then
+            echo "No source changes to commit."
+          else
+            git commit -m "Add V2 packet diagnostics and NACK support"
+            git push origin HEAD:v1.3-development
+          fi
