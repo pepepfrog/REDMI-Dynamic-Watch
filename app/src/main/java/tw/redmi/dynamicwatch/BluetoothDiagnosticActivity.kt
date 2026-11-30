@@ -52,36 +52,23 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             object : BluetoothConnectionManager.Listener {
 
                 override fun onStatus(message: String) {
-
-                    if (isFinishing || isDestroyed) {
-                        return
-                    }
-
-                    val previousLines =
-                        resultText.text.toString()
-                            .lines()
-                            .take(12)
-
-                    resultText.text =
-                        "連線狀態：$message\n" +
-                        previousLines.joinToString("\n")
+                    if (isFinishing || isDestroyed) return
+                    appendDiagnostic("連線狀態：$message")
                 }
 
                 override fun onConnected(
                     version: Int,
                     response: String
                 ) {
+                    if (isFinishing || isDestroyed) return
 
-                    if (isFinishing || isDestroyed) {
-                        return
-                    }
-
-                    resultText.text =
+                    appendDiagnostic(
                         "身分認證成功\n\n" +
-                        "SPP 協定版本：V$version\n\n" +
-                        "Session Response：\n$response\n\n" +
-                        "目前狀態：保持加密連線中\n\n" +
-                        "尚未執行錶盤上傳。"
+                            "SPP 協定版本：V$version\n\n" +
+                            "Session Response：\n$response\n\n" +
+                            "目前狀態：保持加密連線中\n\n" +
+                            "等待接收 Protobuf 命令。"
+                    )
 
                     connectButton.isEnabled = false
                     disconnectButton.isEnabled = true
@@ -89,13 +76,9 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 }
 
                 override fun onDisconnected(message: String) {
+                    if (isFinishing || isDestroyed) return
 
-                    if (isFinishing || isDestroyed) {
-                        return
-                    }
-
-                    resultText.text =
-                        "連線已結束\n\n$message"
+                    appendDiagnostic("連線已結束\n$message")
 
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
@@ -103,22 +86,114 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 }
 
                 override fun onError(message: String) {
+                    if (isFinishing || isDestroyed) return
 
-                    if (isFinishing || isDestroyed) {
-                        return
-                    }
-
-                    resultText.text =
-                        "藍牙錯誤\n\n$message"
+                    appendDiagnostic("藍牙錯誤\n$message")
 
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
                 }
+
+                override fun onDataMessage(
+                    message: XiaomiV2Transport.DataMessage
+                ) {
+                    if (isFinishing || isDestroyed) return
+
+                    val report = buildString {
+                        appendLine("Protobuf 資料解析")
+                        appendLine("Sequence：${message.sequence}")
+                        appendLine("RawChannel：0x${message.rawChannel.toString(16).uppercase()}")
+                        appendLine("Channel：${message.channel}")
+                        appendLine("Opcode：${message.opcode}")
+                        appendLine("Encrypted：${message.encrypted}")
+                        appendLine("WireBytes：${message.wireBodySize}")
+                        appendLine("DecodedBytes：${message.body.size}")
+
+                        try {
+                            val command =
+                                XiaomiProtoParser.parseCommand(message.body)
+
+                            appendLine()
+                            appendLine("Command Type：${command.type}")
+                            appendLine("Command Subtype：${command.subtype ?: "未提供"}")
+                            appendLine("Command Status：${command.status ?: "未提供"}")
+                            appendLine()
+                            appendLine("Protobuf Fields：")
+
+                            command.fields.forEach { field ->
+                                appendLine(
+                                    formatField(field)
+                                )
+                            }
+
+                            append("Command 解析成功")
+
+                        } catch (commandError: Exception) {
+
+                            appendLine()
+                            appendLine(
+                                "Command 結構解析未成功：${commandError.message}"
+                            )
+
+                            try {
+                                val fields =
+                                    XiaomiProtoParser.parseFields(message.body)
+
+                                appendLine()
+                                appendLine("一般 Protobuf 欄位解析：")
+
+                                fields.forEach { field ->
+                                    appendLine(formatField(field))
+                                }
+
+                                append("Protobuf 欄位解析成功")
+
+                            } catch (fieldError: Exception) {
+                                appendLine()
+                                append(
+                                    "Protobuf 欄位解析失敗：${fieldError.message}"
+                                )
+                            }
+                        }
+                    }
+
+                    appendDiagnostic(report)
+                }
             }
         )
 
         buildInterface()
+    }
+
+    private fun formatField(
+        field: XiaomiProtoParser.Field
+    ): String {
+        val valueDescription = when {
+            field.varint != null ->
+                "Varint=${field.varint}"
+
+            field.bytes != null ->
+                "Bytes=${field.bytes.size}"
+
+            else ->
+                "無資料"
+        }
+
+        return "Field ${field.number} | WireType=${field.wireType} | $valueDescription"
+    }
+
+    private fun appendDiagnostic(message: String) {
+        if (!::resultText.isInitialized) return
+
+        val previousLines = resultText.text
+            .toString()
+            .lines()
+            .take(24)
+
+        resultText.text =
+            message + "\n\n" +
+                previousLines.joinToString("\n")
     }
 
     private fun buildInterface() {
@@ -136,8 +211,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         resultText = TextView(this).apply {
             text =
                 "等待操作。\n\n" +
-                "目標裝置：REDMI Watch 6 Lite\n" +
-                "型號：M2565W1"
+                    "目標裝置：REDMI Watch 6 Lite\n" +
+                    "型號：M2565W1"
 
             textSize = 15f
 
@@ -159,7 +234,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
             inputType =
                 InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD
 
             setSingleLine(true)
         }
@@ -289,8 +364,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 devices.joinToString("\n\n") {
 
                     "名稱：${it.name ?: "未命名"}\n" +
-                    "藍牙類型：${it.type}\n" +
-                    "位址：${it.address}"
+                        "藍牙類型：${it.type}\n" +
+                        "位址：${it.address}"
                 }
             }
 
@@ -315,7 +390,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
             resultText.text =
                 "Auth Key 格式錯誤。\n\n" +
-                "請輸入 32 個十六進位字元，也就是 16 bytes。"
+                    "請輸入 32 個十六進位字元，也就是 16 bytes。"
 
             return
         }
@@ -356,7 +431,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
             resultText.text =
                 "找不到已配對的 REDMI Watch 6 Lite。\n\n" +
-                "請確認手錶已透過 Mi Fitness 配對。"
+                    "請確認手錶已透過 Mi Fitness 配對。"
 
             return
         }
@@ -384,18 +459,19 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         resultText.text =
             "準備進行身分認證……\n\n" +
-            "裝置：${device.name}\n" +
-            "型號：M2565W1\n\n" +
-            "執行流程：\n" +
-            "1. 建立 Bluetooth SPP 連線\n" +
-            "2. 查詢 SPP 協定版本\n" +
-            "3. 初始化 V2 Session\n" +
-            "4. 發送 Phone Nonce\n" +
-            "5. 接收 Watch Nonce 與 HMAC\n" +
-            "6. 驗證 HMAC 並衍生金鑰\n" +
-            "7. 發送 AES-CCM 加密的 Auth Confirm\n" +
-            "8. 等待手錶認證結果\n\n" +
-            "目前不會上傳任何錶盤檔案。"
+                "裝置：${device.name}\n" +
+                "型號：M2565W1\n\n" +
+                "執行流程：\n" +
+                "1. 建立 Bluetooth SPP 連線\n" +
+                "2. 查詢 SPP 協定版本\n" +
+                "3. 初始化 V2 Session\n" +
+                "4. 發送 Phone Nonce\n" +
+                "5. 接收 Watch Nonce 與 HMAC\n" +
+                "6. 驗證 HMAC 並衍生金鑰\n" +
+                "7. 發送 AES-CCM 加密的 Auth Confirm\n" +
+                "8. 等待手錶認證結果\n\n" +
+                "認證成功後將啟用 Protobuf 命令診斷。\n" +
+                "目前不會上傳任何錶盤檔案。"
 
         connectionManager.connect(
             device,
