@@ -91,6 +91,12 @@ class MainActivity : ComponentActivity() {
         label("REDMI Dynamic Watch", 24f)
         label("GIF 動態桌布製作工具 1.3.0 測試版", 14f)
 
+        button("錶盤 BIN 檔案分析") {
+            startActivity(
+                Intent(this, WatchfaceAnalyzerActivity::class.java)
+            )
+        }
+
         button("手錶藍牙診斷") {
             startActivity(
                 Intent(this, BluetoothDiagnosticActivity::class.java)
@@ -140,9 +146,11 @@ class MainActivity : ComponentActivity() {
                             updateTime(t)
                         }
                     }
+
                     override fun onStartTrackingTouch(bar: SeekBar?) {
                         isDragging = true
                     }
+
                     override fun onStopTrackingTouch(bar: SeekBar?) {
                         isDragging = false
                     }
@@ -167,26 +175,43 @@ class MainActivity : ComponentActivity() {
 
         label("輸出幀率")
         fpsSpinner = Spinner(this)
-        val fpsOptions = listOf("原始幀", "15 FPS", "24 FPS", "30 FPS", "60 FPS")
+        val fpsOptions = listOf(
+            "原始幀",
+            "15 FPS",
+            "24 FPS",
+            "30 FPS",
+            "60 FPS"
+        )
         fpsSpinner.adapter = ArrayAdapter(
-            this, android.R.layout.simple_spinner_dropdown_item, fpsOptions
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            fpsOptions
         )
         root.addView(fpsSpinner, matchWrap())
 
         label("畫面裁切模式")
         cropSpinner = Spinner(this)
-        val cropOptions = listOf("填滿畫面", "完整顯示", "自訂裁切")
+        val cropOptions = listOf(
+            "填滿畫面",
+            "完整顯示",
+            "自訂裁切"
+        )
         cropSpinner.adapter = ArrayAdapter(
-            this, android.R.layout.simple_spinner_dropdown_item, cropOptions
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            cropOptions
         )
         root.addView(cropSpinner, matchWrap())
 
         cropSpinner.onItemSelectedListener =
             object : AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
+
                 override fun onItemSelected(
-                    parent: AdapterView<*>?, view: View?,
-                    position: Int, id: Long
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
                 ) {
                     preview.cropMode = position
                     preview.invalidate()
@@ -251,11 +276,15 @@ class MainActivity : ComponentActivity() {
     ): SeekBar.OnSeekBarChangeListener {
         return object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(
-                bar: SeekBar?, value: Int, fromUser: Boolean
+                bar: SeekBar?,
+                value: Int,
+                fromUser: Boolean
             ) {
                 callback(value)
             }
+
             override fun onStartTrackingTouch(bar: SeekBar?) {}
+
             override fun onStopTrackingTouch(bar: SeekBar?) {}
         }
     }
@@ -321,8 +350,11 @@ class MainActivity : ComponentActivity() {
     private fun formatTime(ms: Int): String {
         val s = ms / 1000
         return String.format(
-            Locale.US, "%02d:%02d.%03d",
-            s / 60, s % 60, ms % 1000
+            Locale.US,
+            "%02d:%02d.%03d",
+            s / 60,
+            s % 60,
+            ms % 1000
         )
     }
 
@@ -336,6 +368,7 @@ class MainActivity : ComponentActivity() {
 
         Thread {
             var success = false
+
             try {
                 val gif = GifDrawable(bytes)
                 val source = gif.seekToPositionAndGet(time)
@@ -343,7 +376,8 @@ class MainActivity : ComponentActivity() {
 
                 try {
                     success = saveBitmap(
-                        output, "RDW_selected_${timestamp()}.png"
+                        output,
+                        "RDW_selected_${timestamp()}.png"
                     )
                 } finally {
                     output.recycle()
@@ -423,8 +457,12 @@ class MainActivity : ComponentActivity() {
                     try {
                         val name =
                             "RDW_${prefix}_frame_" +
-                            String.format(Locale.US, "%04d", i + 1) +
-                            ".png"
+                                String.format(
+                                    Locale.US,
+                                    "%04d",
+                                    i + 1
+                                ) +
+                                ".png"
 
                         if (saveBitmap(output, name)) {
                             exported++
@@ -446,7 +484,7 @@ class MainActivity : ComponentActivity() {
                 setControlsEnabled(true)
                 status.text =
                     "匯出完成：$exported 張 PNG" +
-                    if (failed) "（部分檔案可能失敗）" else ""
+                        if (failed) "（部分檔案可能失敗）" else ""
             }
         }.start()
     }
@@ -459,7 +497,9 @@ class MainActivity : ComponentActivity() {
         val height = 502
 
         val output = Bitmap.createBitmap(
-            width, height, Bitmap.Config.ARGB_8888
+            width,
+            height,
+            Bitmap.Config.ARGB_8888
         )
 
         val canvas = Canvas(output)
@@ -483,20 +523,27 @@ class MainActivity : ComponentActivity() {
 
         val extraX = if (settings.cropMode == 2) {
             settings.offsetX * max(0f, dw - width) / 2f
-        } else 0f
+        } else {
+            0f
+        }
 
         val extraY = if (settings.cropMode == 2) {
             settings.offsetY * max(0f, dh - height) / 2f
-        } else 0f
+        } else {
+            0f
+        }
 
         val left = (width - dw) / 2f + extraX
         val top = (height - dh) / 2f + extraY
 
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val paint = Paint(
+            Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG
+        )
         paint.isDither = true
 
         canvas.drawBitmap(
-            source, null,
+            source,
+            null,
             RectF(left, top, left + dw, top + dh),
             paint
         )
@@ -505,7 +552,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveBitmap(
-        bitmap: Bitmap, filename: String
+        bitmap: Bitmap,
+        filename: String
     ): Boolean {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, filename)
@@ -545,9 +593,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun timestamp() =
-        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        SimpleDateFormat(
+            "yyyyMMdd_HHmmss",
+            Locale.US
+        ).format(Date())
 
-    private fun matchWrap() = LinearLayout.LayoutParams(-1, -2)
+    private fun matchWrap() =
+        LinearLayout.LayoutParams(-1, -2)
 
     private fun dp(value: Int) =
         (value * resources.displayMetrics.density).toInt()
@@ -565,7 +617,9 @@ data class PreviewSettings(
     val offsetY: Float
 )
 
-class GifPreviewView(context: android.content.Context) : View(context) {
+class GifPreviewView(
+    context: android.content.Context
+) : View(context) {
 
     private var gif: GifDrawable? = null
 
@@ -594,7 +648,10 @@ class GifPreviewView(context: android.content.Context) : View(context) {
     }
 
     fun settings() = PreviewSettings(
-        cropMode, zoom, offsetX, offsetY
+        cropMode,
+        zoom,
+        offsetX,
+        offsetY
     )
 
     fun setGif(bytes: ByteArray) {
@@ -614,11 +671,13 @@ class GifPreviewView(context: android.content.Context) : View(context) {
             startedAt =
                 SystemClock.uptimeMillis() - currentTimeMs
         }
+
         invalidate()
     }
 
     fun play() {
         val drawable = gif ?: return
+
         if (!isPlaying) {
             drawable.seekTo(currentTimeMs)
             drawable.start()
@@ -652,6 +711,8 @@ class GifPreviewView(context: android.content.Context) : View(context) {
 
         onTimeChanged?.invoke(currentTimeMs)
 
-        if (isPlaying) postInvalidateOnAnimation()
+        if (isPlaying) {
+            postInvalidateOnAnimation()
+        }
     }
 }
