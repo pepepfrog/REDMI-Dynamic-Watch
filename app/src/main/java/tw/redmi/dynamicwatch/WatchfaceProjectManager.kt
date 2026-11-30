@@ -2,21 +2,27 @@
 package tw.redmi.dynamicwatch
 
 import java.io.File
-import java.io.IOException
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.zip.ZipFile
 
 /**
  * REDMI Dynamic Watch
  *
  * 錶盤專案管理器
  *
- * 整合：
- * - WatchfaceProjectGenerator
- * - WatchfaceProjectValidator
- *
- * 負責專案建立、匯入、驗證、查詢及刪除。
+ * 負責：
+ * 1. 建立專案
+ * 2. 匯入 ZIP 專案
+ * 3. 驗證專案
+ * 4. 列出專案
+ * 5. 讀取專案資訊
+ * 6. 刪除專案
+ * 7. 統計儲存空間
  *
  * 注意：
- * 專案 ZIP 不等於手錶可安裝的錶盤檔案。
+ * 這裡管理的是專案 ZIP，
+ * 並非手錶可直接安裝的錶盤檔案。
  */
 class WatchfaceProjectManager(
     private val rootDirectory: File
@@ -24,38 +30,39 @@ class WatchfaceProjectManager(
 
     companion object {
         private const val PROJECT_DIRECTORY = "projects"
-        private const val PROJECT_EXTENSION = ".rdwproj"
         private const val MAX_IMPORT_SIZE = 100L * 1024L * 1024L
     }
 
-    private val generator = WatchfaceProjectGenerator()
-    private val validator = WatchfaceProjectValidator()
-
     data class ManagedProject(
-        val id: String,
-        val name: String,
         val file: File,
-        val fileSize: Long,
+        val name: String,
+        val author: String,
+        val description: String,
+        val deviceName: String,
+        val width: Int,
+        val height: Int,
         val frameCount: Int,
         val frameRate: Int,
-        val valid: Boolean
+        val loop: Boolean,
+        val compiled: Boolean,
+        val fileSize: Long,
+        val lastModified: Long
     )
 
     data class ManagerResult(
         val success: Boolean,
-        val project: ManagedProject? = null,
-        val validation: WatchfaceProjectValidator.ValidationResult? = null,
+        val project: ManagedProject?,
         val message: String
     )
 
-    /**
-     * 專案儲存資料夾。
-     */
     private val projectDirectory: File
         get() = File(rootDirectory, PROJECT_DIRECTORY)
 
+    private val generator = WatchfaceProjectGenerator()
+    private val validator = WatchfaceProjectValidator()
+
     /**
-     * 初始化專案儲存環境。
+     * 初始化專案儲存資料夾。
      */
     fun initialize(): Boolean {
         return try {
@@ -80,9 +87,7 @@ class WatchfaceProjectManager(
     }
 
     /**
-     * 建立新專案。
-     *
-     * framesDirectory 必須包含 410×502 PNG。
+     * 建立新錶盤專案。
      */
     fun createProject(
         framesDirectory: File,
@@ -90,34 +95,24 @@ class WatchfaceProjectManager(
     ): ManagerResult {
 
         if (!initialize()) {
-            return ManagerResult(
-                success = false,
-                message = "無法建立專案儲存資料夾。"
-            )
+            return failure("無法建立專案儲存資料夾。")
         }
 
-        val safeName = sanitizeName(config.name)
-
-        if (safeName.isBlank()) {
-            return ManagerResult(
-                success = false,
-                message = "專案名稱不合法。"
-            )
+        if (config.name.isBlank()) {
+            return failure("錶盤名稱不可空白。")
         }
 
-        val outputFile = createUniqueFile(safeName)
+        val outputFile = createUniqueFile(config.name)
 
-        val generatorResult = generator.generate(
+        val generated = generator.generate(
             framesDirectory = framesDirectory,
             outputFile = outputFile,
             config = config
         )
 
-        if (!generatorResult.success) {
-            return ManagerResult(
-                success = false,
-                message = generatorResult.message
-            )
+        if (!generated.success) {
+            outputFile.delete()
+            return failure(generated.message)
         }
 
         val validation = validator.validate(outputFile)
@@ -125,93 +120,79 @@ class WatchfaceProjectManager(
         if (!validation.valid) {
             outputFile.delete()
 
-            return ManagerResult(
-                success = false,
-                validation = validation,
-                message = "專案建立後驗證失敗。"
+            return failure(
+                "專案建立後驗證失敗：" +
+                    validation.errors.joinToString("；")
             )
         }
 
         val managed = buildManagedProject(outputFile)
+            ?: run {
+                outputFile.delete()
+                return failure("無法讀取新建立的專案資訊。")
+            }
 
         return ManagerResult(
-            success = managed != null,
+            success = true,
             project = managed,
-            validation = validation,
-            message = if (managed != null) {
-                "錶盤專案建立成功。"
-            } else {
-                "專案已建立，但讀取專案資訊失敗。"
-            }
+            message = "專案建立成功，共 ${managed.frameCount} 個影格。"
         )
     }
 
     /**
-     * 匯入外部專案 ZIP。
+     * 匯入 ZIP 專案。
      *
-     * 匯入前會先檢查檔案大小，
-     * 再複製到 App 專屬資料夾並驗證。
+     * 目前只接受 ZIP 格式。
+     * 不會把任意副檔名直接當成有效專案。
      */
     fun importProject(
         sourceFile: File
     ): ManagerResult {
 
         if (!initialize()) {
-            return ManagerResult(
-                success = false,
-                message = "無法建立專案儲存資料夾。"
-            )
+            return failure("無法建立專案儲存資料夾。")
         }
 
         if (!sourceFile.exists() || !sourceFile.isFile) {
-            return ManagerResult(
-                success = false,
-                message = "找不到要匯入的檔案。"
-            )
+            return failure("找不到要匯入的檔案。")
         }
 
-        if (!sourceFile.extension.equals("zip", true) &&
-            !sourceFile.extension.equals("rdwproj", true)
-        ) {
-            return ManagerResult(
-                success = false,
-                message = "只支援 ZIP 錶盤專案。"
-            )
+        if (!sourceFile.extension.equals("zip", true)) {
+            return failure("目前只支援 ZIP 專案檔。")
         }
 
         if (sourceFile.length() <= 0L) {
-            return ManagerResult(
-                success = false,
-                message = "匯入檔案是空的。"
-            )
+            return failure("匯入檔案是空的。")
         }
 
         if (sourceFile.length() > MAX_IMPORT_SIZE) {
-            return ManagerResult(
-                success = false,
-                message = "專案超過 100 MB，拒絕匯入。"
-            )
+            return failure("匯入檔案超過 100 MB 限制。")
         }
 
+        // 先確認來源確實是可讀取的 ZIP。
+        try {
+            ZipFile(sourceFile).use { zip ->
+                if (zip.getEntry("project.json") == null ||
+                    zip.getEntry("manifest.json") == null
+                ) {
+                    return failure("ZIP 缺少專案必要檔案。")
+                }
+            }
+        } catch (_: Exception) {
+            return failure("匯入檔案不是有效的 ZIP。")
+        }
+
+        // 先複製到暫存檔，避免無效檔案留在專案資料夾。
         val temporaryFile = File(
             projectDirectory,
             "import_${System.currentTimeMillis()}.tmp"
         )
 
         try {
-            sourceFile.inputStream().use { input ->
-                temporaryFile.outputStream().use { output ->
+            FileInputStream(sourceFile).use { input ->
+                FileOutputStream(temporaryFile).use { output ->
                     input.copyTo(output)
                 }
-            }
-
-            if (temporaryFile.length() <= 0L) {
-                temporaryFile.delete()
-
-                return ManagerResult(
-                    success = false,
-                    message = "檔案複製失敗。"
-                )
             }
 
             val validation = validator.validate(temporaryFile)
@@ -219,48 +200,46 @@ class WatchfaceProjectManager(
             if (!validation.valid) {
                 temporaryFile.delete()
 
-                return ManagerResult(
-                    success = false,
-                    validation = validation,
-                    message = validation.message
+                return failure(
+                    "專案驗證失敗：" +
+                        validation.errors.joinToString("；")
                 )
             }
 
-            val safeName = sanitizeName(
+            val destination = createUniqueFile(
                 validation.projectName.ifBlank {
                     sourceFile.nameWithoutExtension
                 }
             )
 
-            val destination = createUniqueFile(safeName)
-
             if (!temporaryFile.renameTo(destination)) {
-                temporaryFile.copyTo(
-                    destination,
-                    overwrite = false
-                )
+                FileInputStream(temporaryFile).use { input ->
+                    FileOutputStream(destination).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+
                 temporaryFile.delete()
             }
 
             val managed = buildManagedProject(destination)
 
-            return ManagerResult(
-                success = managed != null,
-                project = managed,
-                validation = validation,
-                message = if (managed != null) {
-                    "錶盤專案匯入成功。"
-                } else {
-                    "專案已匯入，但讀取資訊失敗。"
+                ?: run {
+                    destination.delete()
+                    return failure("匯入後無法讀取專案資訊。")
                 }
+
+            return ManagerResult(
+                success = true,
+                project = managed,
+                message = "專案匯入成功。"
             )
 
         } catch (e: Exception) {
             temporaryFile.delete()
 
-            return ManagerResult(
-                success = false,
-                message = "匯入失敗：${e.message ?: "未知錯誤"}"
+            return failure(
+                "匯入失敗：${e.message ?: "未知錯誤"}"
             )
         }
     }
@@ -269,41 +248,39 @@ class WatchfaceProjectManager(
      * 驗證指定專案。
      */
     fun validateProject(
-        projectId: String
-    ): ManagerResult {
-
-        val file = findProjectFile(projectId)
-            ?: return ManagerResult(
-                success = false,
-                message = "找不到指定專案。"
-            )
-
-        val validation = validator.validate(file)
-
-        return ManagerResult(
-            success = validation.valid,
-            project = buildManagedProject(file),
-            validation = validation,
-            message = validation.message
-        )
+        projectFile: File
+    ): WatchfaceProjectValidator.ValidationResult {
+        return validator.validate(projectFile)
     }
 
     /**
-     * 取得專案資訊。
+     * 依檔名取得專案。
      */
     fun getProject(
-        projectId: String
+        fileName: String
     ): ManagedProject? {
 
-        val file = findProjectFile(projectId) ?: return null
+        if (!initialize()) {
+            return null
+        }
+
+        val safeName = File(fileName).name
+
+        if (safeName != fileName) {
+            return null
+        }
+
+        val file = File(projectDirectory, safeName)
+
+        if (!file.exists() || !file.isFile) {
+            return null
+        }
 
         return buildManagedProject(file)
     }
 
     /**
-     * 列出所有專案。
-     *
-     * 只列出能通過驗證的專案。
+     * 列出所有有效專案。
      */
     fun listProjects(): List<ManagedProject> {
 
@@ -311,138 +288,119 @@ class WatchfaceProjectManager(
             return emptyList()
         }
 
-        val files = projectDirectory.listFiles()
+        return projectDirectory
+            .listFiles()
             ?.filter {
                 it.isFile &&
-                    (
-                        it.extension.equals("zip", true) ||
-                            it.extension.equals("rdwproj", true)
-                        )
+                    it.extension.equals("zip", true)
             }
-            ?.sortedByDescending { it.lastModified() }
+            ?.mapNotNull {
+                buildManagedProject(it)
+            }
+            ?.sortedByDescending {
+                it.lastModified
+            }
             ?: emptyList()
-
-        return files.mapNotNull { file ->
-            buildManagedProject(file)
-        }
     }
 
     /**
-     * 刪除指定專案。
+     * 刪除專案。
      */
     fun deleteProject(
-        projectId: String
-    ): ManagerResult {
+        fileName: String
+    ): Boolean {
 
-        val file = findProjectFile(projectId)
-            ?: return ManagerResult(
-                success = false,
-                message = "找不到指定專案。"
-            )
-
-        return try {
-            val deleted = file.delete()
-
-            ManagerResult(
-                success = deleted,
-                message = if (deleted) {
-                    "專案已刪除。"
-                } else {
-                    "無法刪除專案。"
-                }
-            )
-        } catch (e: Exception) {
-            ManagerResult(
-                success = false,
-                message = "刪除失敗：${e.message}"
-            )
+        if (!initialize()) {
+            return false
         }
+
+        val safeName = File(fileName).name
+
+        if (safeName != fileName) {
+            return false
+        }
+
+        val file = File(projectDirectory, safeName)
+
+        if (!file.exists() || !file.isFile) {
+            return false
+        }
+
+        return file.delete()
     }
 
     /**
-     * 取得專案數量。
+     * 取得有效專案數量。
      */
     fun getProjectCount(): Int {
         return listProjects().size
     }
 
     /**
-     * 取得專案總儲存空間。
+     * 取得專案資料夾總容量。
      */
     fun getTotalStorageBytes(): Long {
-        return listProjects().sumOf { it.fileSize }
+
+        if (!initialize()) {
+            return 0L
+        }
+
+        return projectDirectory
+            .listFiles()
+            ?.filter { it.isFile }
+            ?.sumOf { it.length() }
+            ?: 0L
     }
 
     /**
-     * 建立專案資料物件。
+     * 將驗證通過的 ZIP 轉成管理資訊。
      */
     private fun buildManagedProject(
         file: File
     ): ManagedProject? {
 
+        val validation = validator.validate(file)
+
+        if (!validation.valid) {
+            return null
+        }
+
         val info = validator.readProjectInfo(file)
             ?: return null
 
         return ManagedProject(
-            id = file.nameWithoutExtension,
-            name = info.name,
             file = file,
-            fileSize = file.length(),
+            name = info.name,
+            author = info.author,
+            description = info.description,
+            deviceName = info.deviceName,
+            width = info.width,
+            height = info.height,
             frameCount = info.frameCount,
             frameRate = info.frameRate,
-            valid = true
+            loop = info.loop,
+            compiled = info.compiled,
+            fileSize = file.length(),
+            lastModified = file.lastModified()
         )
     }
 
     /**
-     * 使用安全的專案 ID 查找檔案。
-     */
-    private fun findProjectFile(
-        projectId: String
-    ): File? {
-
-        if (projectId.isBlank()) {
-            return null
-        }
-
-        if (
-            projectId.contains("/") ||
-            projectId.contains("\\") ||
-            projectId == "." ||
-            projectId == ".."
-        ) {
-            return null
-        }
-
-        if (!initialize()) {
-            return null
-        }
-
-        val candidates = listOf(
-            File(projectDirectory, "$projectId$PROJECT_EXTENSION"),
-            File(projectDirectory, "$projectId.zip")
-        )
-
-        return candidates.firstOrNull {
-            it.exists() && it.isFile &&
-                it.canonicalFile.parentFile ==
-                projectDirectory.canonicalFile
-        }
-    }
-
-    /**
-     * 產生不重複的專案檔名。
+     * 建立不重複的 ZIP 檔名。
      */
     private fun createUniqueFile(
-        name: String
+        projectName: String
     ): File {
 
-        val baseName = sanitizeName(name)
-            .ifBlank { "watchface" }
+        val safeName = projectName
+            .trim()
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .take(60)
+            .ifBlank { "Watchface" }
 
         var candidate = File(
             projectDirectory,
-            "$baseName$PROJECT_EXTENSION"
+            "$safeName.zip"
         )
 
         var index = 1
@@ -450,7 +408,7 @@ class WatchfaceProjectManager(
         while (candidate.exists()) {
             candidate = File(
                 projectDirectory,
-                "${baseName}_$index$PROJECT_EXTENSION"
+                "${safeName}_$index.zip"
             )
             index++
         }
@@ -458,17 +416,11 @@ class WatchfaceProjectManager(
         return candidate
     }
 
-    /**
-     * 清理檔名，避免路徑注入及特殊字元。
-     */
-    private fun sanitizeName(
-        name: String
-    ): String {
-
-        return name.trim()
-            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            .replace(Regex("\\s+"), "_")
-            .take(60)
-            .trim('_')
-    }
+    private fun failure(
+        message: String
+    ) = ManagerResult(
+        success = false,
+        project = null,
+        message = message
+    )
 }
