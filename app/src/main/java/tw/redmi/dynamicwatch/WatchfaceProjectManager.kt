@@ -1,6 +1,7 @@
 
 package tw.redmi.dynamicwatch
 
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -11,18 +12,16 @@ import java.util.zip.ZipFile
  *
  * 錶盤專案管理器
  *
- * 負責：
+ * 支援：
  * 1. 建立專案
- * 2. 匯入 ZIP 專案
- * 3. 驗證專案
- * 4. 列出專案
- * 5. 讀取專案資訊
- * 6. 刪除專案
- * 7. 統計儲存空間
+ * 2. 匯入一般專案 ZIP
+ * 3. 匯入 RDW RGB565 資源 ZIP 並自動轉換
+ * 4. 驗證專案
+ * 5. 列出、讀取及刪除專案
+ * 6. 統計儲存空間
  *
  * 注意：
- * 這裡管理的是專案 ZIP，
- * 並非手錶可直接安裝的錶盤檔案。
+ * 專案 ZIP 並非手錶可直接安裝的錶盤檔案。
  */
 class WatchfaceProjectManager(
     private val rootDirectory: File
@@ -60,10 +59,8 @@ class WatchfaceProjectManager(
 
     private val generator = WatchfaceProjectGenerator()
     private val validator = WatchfaceProjectValidator()
+    private val rdwConverter = RDWAssetProjectConverter()
 
-    /**
-     * 初始化專案儲存資料夾。
-     */
     fun initialize(): Boolean {
         return try {
             if (!rootDirectory.exists()) {
@@ -140,7 +137,7 @@ class WatchfaceProjectManager(
     }
 
     /**
-     * 匯入 ZIP 專案。
+     * 匯入一般專案 ZIP 或 RDW RGB565 資源 ZIP。
      */
     fun importProject(
         sourceFile: File
@@ -155,7 +152,7 @@ class WatchfaceProjectManager(
         }
 
         if (!sourceFile.extension.equals("zip", true)) {
-            return failure("目前只支援 ZIP 專案檔。")
+            return failure("目前只支援 ZIP 檔案。")
         }
 
         if (sourceFile.length() <= 0L) {
@@ -166,20 +163,12 @@ class WatchfaceProjectManager(
             return failure("匯入檔案超過 100 MB 限制。")
         }
 
-        // 確認來源確實是有效 ZIP，且包含必要檔案。
-        try {
-            ZipFile(sourceFile).use { zip ->
-                if (zip.getEntry("project.json") == null ||
-                    zip.getEntry("manifest.json") == null
-                ) {
-                    return failure("ZIP 缺少專案必要檔案。")
-                }
-            }
-        } catch (_: Exception) {
-            return failure("匯入檔案不是有效的 ZIP。")
-        }
+        val importType = detectImportType(sourceFile)
+            ?: return failure(
+                "無法辨識 ZIP 格式。請確認檔案包含有效的專案資料，" +
+                    "或是 REDMI Dynamic Watch 匯出的 RGB565 資源。"
+            )
 
-        // 建立唯一暫存檔，副檔名必須是 .zip。
         val temporaryFile = try {
             File.createTempFile(
                 "import_",
@@ -196,22 +185,43 @@ class WatchfaceProjectManager(
         var destination: File? = null
 
         try {
-            // 複製來源檔案。
-            FileInputStream(sourceFile).use { input ->
-                FileOutputStream(temporaryFile).use { output ->
-                    input.copyTo(output)
-                    output.fd.sync()
+
+            when (importType) {
+
+                ImportType.PROJECT -> {
+                    FileInputStream(sourceFile).use { input ->
+                        FileOutputStream(temporaryFile).use { output ->
+                            input.copyTo(output)
+                            output.fd.sync()
+                        }
+                    }
+                }
+
+                ImportType.RDW_ASSETS -> {
+                    val conversion = rdwConverter.convert(
+                        sourceZip = sourceFile,
+                        outputZip = temporaryFile
+                    )
+
+                    if (!conversion.success) {
+                        return failure(conversion.message)
+                    }
+
+                    if (!temporaryFile.exists() ||
+                        temporaryFile.length() <= 0L
+                    ) {
+                        return failure("RDW 轉換沒有產生有效專案檔。")
+                    }
                 }
             }
 
-            // 再次檢查暫存檔大小。
-            if (temporaryFile.length() <= 0L ||
-                temporaryFile.length() > MAX_IMPORT_SIZE
+            if (!temporaryFile.exists() ||
+                temporaryFile.length() <= 0L
             ) {
-                return failure("暫存檔大小不正確。")
+                return failure("匯入暫存檔是空的。")
             }
 
-            // 驗證專案內容。
+            // 驗證轉換後或複製後的專案 ZIP。
             val validation = validator.validate(temporaryFile)
 
             if (!validation.valid) {
@@ -221,15 +231,15 @@ class WatchfaceProjectManager(
                 )
             }
 
-            // 產生正式專案檔名。
             val projectName = validation.projectName.ifBlank {
                 sourceFile.nameWithoutExtension
             }
 
             destination = createUniqueFile(projectName)
 
-            // 優先使用重新命名，失敗時改用複製。
+            // 優先重新命名，失敗時使用複製。
             if (!temporaryFile.renameTo(destination)) {
+
                 FileInputStream(temporaryFile).use { input ->
                     FileOutputStream(destination).use { output ->
                         input.copyTo(output)
@@ -240,36 +250,98 @@ class WatchfaceProjectManager(
                 temporaryFile.delete()
             }
 
-            // 驗證正式儲存的專案。
+            // 確認正式儲存的檔案可正常讀取。
             val managed = buildManagedProject(destination)
                 ?: return failure("匯入後無法讀取專案資訊。")
+
+            val message = when (importType) {
+                ImportType.PROJECT ->
+                    "專案匯入成功。"
+
+                ImportType.RDW_ASSETS ->
+                    "RDW 資源轉換及匯入成功，共 ${managed.frameCount} 個影格。"
+            }
 
             return ManagerResult(
                 success = true,
                 project = managed,
-                message = "專案匯入成功。"
+                message = message
             )
 
         } catch (e: Exception) {
+
             return failure(
                 "匯入失敗：" +
                     (e.message ?: "未知錯誤")
             )
 
         } finally {
-            // 清理暫存檔。
+
             if (temporaryFile.exists()) {
                 temporaryFile.delete()
             }
 
-            // 如果正式檔案建立失敗或驗證失敗，清理殘留檔案。
-            if (destination != null &&
-                destination.exists() &&
-                buildManagedProject(destination) == null
+            // 只清理無效的正式檔案。
+            val savedFile = destination
+
+            if (savedFile != null &&
+                savedFile.exists() &&
+                buildManagedProject(savedFile) == null
             ) {
-                destination.delete()
+                savedFile.delete()
             }
         }
+    }
+
+    /**
+     * 判斷 ZIP 類型。
+     */
+    private fun detectImportType(
+        sourceFile: File
+    ): ImportType? {
+
+        return try {
+            ZipFile(sourceFile).use { zip ->
+
+                val projectEntry = zip.getEntry("project.json")
+                val manifestEntry = zip.getEntry("manifest.json")
+
+                if (manifestEntry == null) {
+                    return null
+                }
+
+                // 一般專案 ZIP。
+                if (projectEntry != null) {
+                    return ImportType.PROJECT
+                }
+
+                // RDW RGB565 中間資源 ZIP。
+                val manifest = zip.getInputStream(
+                    manifestEntry
+                ).bufferedReader(Charsets.UTF_8).use {
+                    JSONObject(it.readText())
+                }
+
+                val pixelFormat = manifest.optString("pixelFormat")
+                val model = manifest.optString("model")
+
+                if (pixelFormat == "RGB565_LE_RAW" &&
+                    model == "M2565W1"
+                ) {
+                    ImportType.RDW_ASSETS
+                } else {
+                    null
+                }
+            }
+
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private enum class ImportType {
+        PROJECT,
+        RDW_ASSETS
     }
 
     /**
@@ -434,6 +506,25 @@ class WatchfaceProjectManager(
         var index = 1
 
         while (candidate.exists()) {
+            candidate = File(
+                projectDirectory,
+                "${safeName}_$index.zip"
+            )
+            index++
+        }
+
+        return candidate
+    }
+
+    private fun failure(
+        message: String
+    ) = ManagerResult(
+        success = false,
+        project = null,
+        message = message
+    )
+}
+  while (candidate.exists()) {
             candidate = File(
                 projectDirectory,
                 "${safeName}_$index.zip"
