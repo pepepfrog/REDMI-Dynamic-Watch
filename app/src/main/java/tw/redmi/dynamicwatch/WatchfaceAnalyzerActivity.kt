@@ -87,6 +87,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • 錶盤 ID 與名稱
                 • 預覽尺寸與資源區塊位置
                 • 410 × 502 尺寸比例檢查
+                • 原始檔案 HEX / ASCII 診斷
 
                 GIF 資源準備：
                 • GIF 影格抽取
@@ -211,10 +212,12 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             appendLine("預覽區塊偏移：$offset")
             appendLine("預覽資料大小：$dataSize")
             appendLine()
+
             appendLine("Lite 尺寸檢查")
             appendLine("目標尺寸：410 × 502")
             appendLine(report.compatibility)
             appendLine()
+
             appendLine("檢查備註")
 
             if (report.notes.isEmpty()) {
@@ -226,6 +229,20 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             }
 
             appendLine()
+            appendLine("原始檔案診斷")
+            appendLine("────────────────────")
+            appendLine("檔案前 128 Bytes HEX：")
+            appendLine(report.headerHex)
+            appendLine()
+
+            appendLine("檔案前 128 Bytes ASCII：")
+            appendLine(report.headerAscii)
+            appendLine()
+
+            appendLine("檔案最後 64 Bytes HEX：")
+            appendLine(report.tailHex)
+            appendLine()
+
             appendLine("安裝狀態：尚未測試")
             appendLine("本工具沒有向手錶傳送任何資料。")
         }
