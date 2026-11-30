@@ -231,8 +231,8 @@ internal object WatchfaceFileAnalyzer {
             return "未知：沒有可用的預覽尺寸，無法檢查。"
         }
 
-        const val targetWidth = 410.0
-        const val targetHeight = 502.0
+        val targetWidth = 410.0
+        val targetHeight = 502.0
 
         if (width == 410 && height == 502) {
             return "尺寸吻合 410 × 502；錶盤資源相容性仍未經實機驗證。"
