@@ -1,6 +1,7 @@
 
 package tw.redmi.dynamicwatch
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
@@ -58,6 +59,18 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             }
         }
 
+        val assetButton = Button(this).apply {
+            text = "GIF 錶盤資源準備"
+            setOnClickListener {
+                startActivity(
+                    Intent(
+                        this@WatchfaceAnalyzerActivity,
+                        WatchfaceAssetPreparationActivity::class.java
+                    )
+                )
+            }
+        }
+
         statusText = TextView(this).apply {
             text = "等待匯入檔案"
             textSize = 15f
@@ -75,9 +88,15 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • 預覽尺寸與資源區塊位置
                 • 410 × 502 尺寸比例檢查
 
+                GIF 資源準備：
+                • GIF 影格抽取
+                • 410 × 502 尺寸轉換
+                • RGB565 little-endian 輸出
+                • ZIP 資源中間包
+
                 注意：
-                檔案格式辨識成功不代表已確認能安裝至手錶。
-                本工具目前只讀取檔案，不會修改或上傳錶盤。
+                格式辨識成功不代表已確認能安裝至手錶。
+                本工具目前不會向手錶傳送資料。
             """.trimIndent()
         }
 
@@ -89,6 +108,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         root.addView(title)
         root.addView(subtitle)
         root.addView(importButton)
+        root.addView(assetButton)
         root.addView(statusText)
         root.addView(resultText)
         root.addView(backButton)
