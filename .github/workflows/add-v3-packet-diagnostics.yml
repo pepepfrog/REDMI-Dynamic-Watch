@@ -1,0 +1,228 @@
+
+name: Add V3 Packet Diagnostics
+
+on:
+  push:
+    branches:
+      - v1.3-development
+    paths:
+      - .github/workflows/add-v3-packet-diagnostics.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout development branch
+        uses: actions/checkout@v4
+        with:
+          ref: v1.3-development
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Add V3 packet diagnostics
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          root = Path("app/src/main/java/tw/redmi/dynamicwatch")
+
+          transport_path = root / "XiaomiV2Transport.kt"
+          manager_path = root / "BluetoothConnectionManager.kt"
+
+          transport = transport_path.read_text(encoding="utf-8")
+          manager = manager_path.read_text(encoding="utf-8")
+
+          def replace_once(source, old, new, label):
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"{label}: expected 1 match, got {count}"
+                  )
+              print("Applied:", label)
+              return source.replace(old, new, 1)
+
+          transport = replace_once(
+              transport,
+              "        const val PACKET_ACK = 1\n",
+              "        const val PACKET_NACK = 0\n"
+              "        const val PACKET_ACK = 1\n",
+              "NACK packet constant"
+          )
+
+          transport = replace_once(
+              transport,
+              """    data class DataMessage(
+                  val channel: Int,
+                  val opcode: Int,
+                  val body: ByteArray,
+                  val encrypted: Boolean
+              )""",
+              """    data class DataMessage(
+                  val sequence: Int,
+                  val rawChannel: Int,
+                  val channel: Int,
+                  val opcode: Int,
+                  val body: ByteArray,
+                  val encrypted: Boolean,
+                  val wireBodySize: Int
+              )""",
+              "DataMessage diagnostic fields"
+          )
+
+          transport = replace_once(
+              transport,
+              "        if (type !in PACKET_ACK..PACKET_DATA) {",
+              "        if (type !in PACKET_NACK..PACKET_DATA) {",
+              "allow NACK packet type"
+          )
+
+          transport = replace_once(
+              transport,
+              """        val channel = packet.payload[0].toInt() and 0x0F
+                  val opcode = packet.payload[1].toInt() and 0xFF
+
+                  val body = packet.payload.copyOfRange(
+                      2,
+                      packet.payload.size
+                  )
+
+                  return when (opcode) {""",
+              """        val rawChannel = packet.payload[0].toInt() and 0xFF
+                  val channel = rawChannel and 0x0F
+                  val opcode = packet.payload[1].toInt() and 0xFF
+                  val wireBodySize = packet.payload.size - 2
+
+                  val body = packet.payload.copyOfRange(
+                      2,
+                      packet.payload.size
+                  )
+
+                  return when (opcode) {""",
+              "preserve raw channel and wire length"
+          )
+
+          transport = replace_once(
+              transport,
+              """                DataMessage(
+                      channel = channel,
+                      opcode = opcode,
+                      body = body,
+                      encrypted = false
+                  )""",
+              """                DataMessage(
+                      sequence = packet.sequence,
+                      rawChannel = rawChannel,
+                      channel = channel,
+                      opcode = opcode,
+                      body = body,
+                      encrypted = false,
+                      wireBodySize = wireBodySize
+                  )""",
+              "plaintext DataMessage diagnostics"
+          )
+
+          transport = replace_once(
+              transport,
+              """                DataMessage(
+                      channel = channel,
+                      opcode = opcode,
+                      body = authenticator.decryptV2Message(body),
+                      encrypted = true
+                  )""",
+              """                DataMessage(
+                      sequence = packet.sequence,
+                      rawChannel = rawChannel,
+                      channel = channel,
+                      opcode = opcode,
+                      body = authenticator.decryptV2Message(body),
+                      encrypted = true,
+                      wireBodySize = wireBodySize
+                  )""",
+              "encrypted DataMessage diagnostics"
+          )
+
+          manager = replace_once(
+              manager,
+              """            when (packet.type) {
+                  XiaomiV2Transport.PACKET_ACK -> {""",
+              """            when (packet.type) {
+                  XiaomiV2Transport.PACKET_NACK -> {
+                      postStatus(
+                          "收到 V2 NACK：手錶要求確認／重傳的序號=" +
+                              "${packet.sequence}。"
+                      )
+                  }
+
+                  XiaomiV2Transport.PACKET_ACK -> {""",
+              "NACK receive handling"
+          )
+
+          manager = replace_once(
+              manager,
+              """                    postStatus(
+                          "收到 V2 Data：Channel=${message.channel}，" +
+                              "Opcode=${message.opcode}，" +
+                              "Encrypted=${message.encrypted}，" +
+                              "Bytes=${message.body.size}。"
+                      )""",
+              """                    postStatus(
+                          "收到 V2 Data：" +
+                              "Sequence=${message.sequence}，" +
+                              "RawChannel=0x${message.rawChannel.toString(16).uppercase(Locale.ROOT)}，" +
+                              "Channel=${message.channel}，" +
+                              "Opcode=${message.opcode}，" +
+                              "Encrypted=${message.encrypted}，" +
+                              "WireBytes=${message.wireBodySize}，" +
+                              "DecryptedBytes=${message.body.size}。"
+                      )""",
+              "expanded Data packet diagnostics"
+          )
+
+          transport_path.write_text(transport, encoding="utf-8")
+          manager_path.write_text(manager, encoding="utf-8")
+
+          print("V3 packet diagnostics patch completed.")
+          PY
+
+      - name: Verify changes
+        run: |
+          grep -n "PACKET_NACK" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
+          grep -n "wireBodySize" app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
+          grep -n "收到 V2 NACK" app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+          grep -n "RawChannel=" app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+          git diff --check
+
+      - name: Build debug APK
+        run: gradle --no-daemon assembleDebug
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/java/tw/redmi/dynamicwatch/XiaomiV2Transport.kt
+          git add app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+          git commit -m "Add SPP V3 packet diagnostics and NACK support"
+          git push origin HEAD:v1.3-development
