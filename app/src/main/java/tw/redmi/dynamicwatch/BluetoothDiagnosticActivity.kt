@@ -8,7 +8,9 @@ import android.bluetooth.BluetoothManager
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -18,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 class BluetoothDiagnosticActivity : ComponentActivity() {
 
     private lateinit var resultText: TextView
+    private lateinit var authKeyInput: EditText
 
     private lateinit var connectButton: Button
     private lateinit var disconnectButton: Button
@@ -54,9 +57,14 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                         return
                     }
 
+                    val previousLines =
+                        resultText.text.toString()
+                            .lines()
+                            .take(12)
+
                     resultText.text =
-                        "連線狀態：$message\n\n" +
-                        resultText.text
+                        "連線狀態：$message\n" +
+                        previousLines.joinToString("\n")
                 }
 
                 override fun onConnected(
@@ -69,15 +77,14 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     }
 
                     resultText.text =
-                        "SPP V2 Session 初始化完成\n\n" +
-                        "協定版本：V$version\n\n" +
+                        "身分認證成功\n\n" +
+                        "SPP 協定版本：V$version\n\n" +
                         "Session Response：\n$response\n\n" +
-                        "目前狀態：保持連線中\n\n" +
-                        "尚未執行身分認證或錶盤上傳。"
+                        "目前狀態：保持加密連線中\n\n" +
+                        "尚未執行錶盤上傳。"
 
                     connectButton.isEnabled = false
                     disconnectButton.isEnabled = true
-
                     deviceButton.isEnabled = false
                 }
 
@@ -92,7 +99,6 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
-
                     deviceButton.isEnabled = true
                 }
 
@@ -107,7 +113,6 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
-
                     deviceButton.isEnabled = true
                 }
             }
@@ -124,13 +129,15 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "REDMI Watch 藍牙連線管理"
+            text = "REDMI Watch 身分認證診斷"
             textSize = 22f
         }
 
         resultText = TextView(this).apply {
             text =
-                "等待操作。\n\n目標裝置：REDMI Watch 6 Lite"
+                "等待操作。\n\n" +
+                "目標裝置：REDMI Watch 6 Lite\n" +
+                "型號：M2565W1"
 
             textSize = 15f
 
@@ -138,8 +145,31 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 0,
                 24,
                 0,
-                24
+                20
             )
+        }
+
+        val authLabel = TextView(this).apply {
+            text = "Auth Key（32 位十六進位）"
+            textSize = 15f
+        }
+
+        authKeyInput = EditText(this).apply {
+            hint = "輸入 32 位 Auth Key"
+
+            inputType =
+                InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+
+            setSingleLine(true)
+        }
+
+        val authNote = TextView(this).apply {
+            text =
+                "金鑰只在本次連線時使用，不會儲存至檔案或設定。"
+
+            textSize = 12f
+            setPadding(0, 4, 0, 16)
         }
 
         deviceButton = Button(this).apply {
@@ -153,7 +183,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
 
         connectButton = Button(this).apply {
-            text = "連線並初始化 V2 Session"
+            text = "連線並執行身分認證"
 
             setOnClickListener {
                 checkPermissionAndRun {
@@ -164,19 +194,19 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         disconnectButton = Button(this).apply {
             text = "中斷連線"
-
             isEnabled = false
 
             setOnClickListener {
-
                 isEnabled = false
-
                 connectionManager.disconnect()
             }
         }
 
         root.addView(title)
         root.addView(resultText)
+        root.addView(authLabel)
+        root.addView(authKeyInput)
+        root.addView(authNote)
         root.addView(deviceButton)
         root.addView(connectButton)
         root.addView(disconnectButton)
@@ -226,18 +256,9 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
                 val name = it.name ?: ""
 
-                name.contains(
-                    "6 Lite",
-                    true
-                ) ||
-                name.contains(
-                    "M2565W1",
-                    true
-                ) ||
-                name.contains(
-                    "REDMI Watch 6 Lite",
-                    true
-                )
+                name.contains("6 Lite", true) ||
+                    name.contains("M2565W1", true) ||
+                    name.contains("REDMI Watch 6 Lite", true)
             }
     }
 
@@ -283,6 +304,22 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     @SuppressLint("MissingPermission")
     private fun connectToWatch() {
 
+        val authKeyHex = authKeyInput.text
+            .toString()
+            .trim()
+            .removePrefix("0x")
+            .removePrefix("0X")
+            .replace(" ", "")
+
+        if (!Regex("(?i)^[0-9a-f]{32}$").matches(authKeyHex)) {
+
+            resultText.text =
+                "Auth Key 格式錯誤。\n\n" +
+                "請輸入 32 個十六進位字元，也就是 16 bytes。"
+
+            return
+        }
+
         val adapter = try {
 
             getBluetoothAdapter()
@@ -324,23 +361,48 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             return
         }
 
+        val authKeyBytes = try {
+
+            ByteArray(16) { index ->
+                authKeyHex
+                    .substring(index * 2, index * 2 + 2)
+                    .toInt(16)
+                    .toByte()
+            }
+
+        } catch (e: Exception) {
+
+            resultText.text =
+                "Auth Key 轉換失敗：${e.message}"
+
+            return
+        }
+
         connectButton.isEnabled = false
         disconnectButton.isEnabled = true
         deviceButton.isEnabled = false
 
         resultText.text =
-            "準備連線……\n\n" +
+            "準備進行身分認證……\n\n" +
             "裝置：${device.name}\n" +
             "型號：M2565W1\n\n" +
-            "將執行：\n" +
+            "執行流程：\n" +
             "1. 建立 Bluetooth SPP 連線\n" +
-            "2. 查詢協定版本\n" +
-            "3. 發送 V2 Session Start\n" +
-            "4. 接收 Session Response\n" +
-            "5. 維持連線及監聽封包\n" +
-            "6. 斷線時最多自動重連 3 次"
+            "2. 查詢 SPP 協定版本\n" +
+            "3. 初始化 V2 Session\n" +
+            "4. 發送 Phone Nonce\n" +
+            "5. 接收 Watch Nonce 與 HMAC\n" +
+            "6. 驗證 HMAC 並衍生金鑰\n" +
+            "7. 發送 AES-CCM 加密的 Auth Confirm\n" +
+            "8. 等待手錶認證結果\n\n" +
+            "目前不會上傳任何錶盤檔案。"
 
-        connectionManager.connect(device)
+        connectionManager.connect(
+            device,
+            authKeyBytes
+        )
+
+        authKeyInput.text.clear()
     }
 
     override fun onDestroy() {
