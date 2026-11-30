@@ -26,9 +26,7 @@ internal class XiaomiAuthProtocol(
     private val apiLevel: Int,
     private val language: String
 ) {
-
     private val secretKey = authKey.copyOf()
-
     private var sessionKeys: SessionKeys? = null
 
     private data class SessionKeys(
@@ -59,19 +57,16 @@ internal class XiaomiAuthProtocol(
 
     fun buildPhoneNonceCommand(phoneNonce: ByteArray): ByteArray {
         require(phoneNonce.size == 16)
-
         return XiaomiProtoCodec.buildPhoneNonceCommand(phoneNonce)
     }
 
     fun isWatchNonceReply(command: ByteArray): Boolean {
         return try {
             val parsed = XiaomiProtoCodec.parseCommand(command)
-
             parsed.type == 1 &&
                 parsed.subtype == 26 &&
                 parsed.watchNonce?.size == 16 &&
                 parsed.watchHmac?.size == 32
-
         } catch (_: Exception) {
             false
         }
@@ -81,9 +76,7 @@ internal class XiaomiAuthProtocol(
         phoneNonce: ByteArray,
         watchNonceCommand: ByteArray
     ): ByteArray {
-
-        val response =
-            XiaomiProtoCodec.parseCommand(watchNonceCommand)
+        val response = XiaomiProtoCodec.parseCommand(watchNonceCommand)
 
         if (response.type != 1 || response.subtype != 26) {
             throw XiaomiAuthenticationException(
@@ -101,7 +94,8 @@ internal class XiaomiAuthProtocol(
                 "手錶沒有提供 HMAC。"
             )
 
-        if (phoneNonce.size != 16 ||
+        if (
+            phoneNonce.size != 16 ||
             watchNonce.size != 16 ||
             watchHmac.size != 32
         ) {
@@ -123,7 +117,6 @@ internal class XiaomiAuthProtocol(
 
         if (!MessageDigest.isEqual(expectedHmac, watchHmac)) {
             derived.clear()
-
             throw XiaomiAuthenticationException(
                 "Watch HMAC 驗證失敗。Auth Key 不正確，或手錶不相容。"
             )
@@ -137,13 +130,11 @@ internal class XiaomiAuthProtocol(
             concatenate(phoneNonce, watchNonce)
         )
 
-        val deviceInfo = buildDeviceInfo()
-
         val encryptedDeviceInfo = encryptAesCcm(
             derived.encryptionKey,
             derived.encryptionNonce,
             0,
-            deviceInfo
+            buildDeviceInfo()
         )
 
         return XiaomiProtoCodec.buildAuthConfirmCommand(
@@ -156,12 +147,10 @@ internal class XiaomiAuthProtocol(
         return try {
             val parsed = XiaomiProtoCodec.parseCommand(command)
 
+            // CMD_AUTH (27) 本身就是認證完成回覆。
+            // 另外也接受 Auth.Status = 1 的成功狀態。
             parsed.type == 1 &&
-                (
-                    parsed.subtype == 27 && parsed.authStatus != 0L ||
-                    parsed.authStatus == 1L
-                )
-
+                (parsed.subtype == 27 || parsed.authStatus == 1L)
         } catch (_: Exception) {
             false
         }
@@ -171,8 +160,9 @@ internal class XiaomiAuthProtocol(
         return try {
             val parsed = XiaomiProtoCodec.parseCommand(command)
 
-            parsed.type == 1 && parsed.authStatus == 0L
-
+            parsed.type == 1 &&
+                parsed.subtype != 27 &&
+                parsed.authStatus == 0L
         } catch (_: Exception) {
             false
         }
@@ -182,20 +172,14 @@ internal class XiaomiAuthProtocol(
         val keys = sessionKeys
             ?: throw IOException("尚未建立 V2 加密金鑰。")
 
-        return aesCtrCrypt(
-            keys.decryptionKey,
-            ciphertext
-        )
+        return aesCtrCrypt(keys.decryptionKey, ciphertext)
     }
 
     fun encryptV2Message(plaintext: ByteArray): ByteArray {
         val keys = sessionKeys
             ?: throw IOException("尚未建立 V2 加密金鑰。")
 
-        return aesCtrCrypt(
-            keys.encryptionKey,
-            plaintext
-        )
+        return aesCtrCrypt(keys.encryptionKey, plaintext)
     }
 
     fun clear() {
@@ -212,7 +196,10 @@ internal class XiaomiAuthProtocol(
 
         return ProtoWriter()
             .uint32(1, 0)
-            .fixed32(2, java.lang.Float.floatToIntBits(apiLevel.toFloat()))
+            .fixed32(
+                2,
+                java.lang.Float.floatToIntBits(apiLevel.toFloat())
+            )
             .string(3, phoneName)
             .uint32(4, 224)
             .string(5, region)
@@ -224,15 +211,8 @@ internal class XiaomiAuthProtocol(
         phoneNonce: ByteArray,
         watchNonce: ByteArray
     ): SessionKeys {
-
-        // The authentication salt is the two nonces in that order.
         val salt = concatenate(phoneNonce, watchNonce)
-
-        val pseudoRandomKey = hmacSha256(
-            salt,
-            secret
-        )
-
+        val pseudoRandomKey = hmacSha256(salt, secret)
         val info = "miwear-auth".toByteArray(Charsets.UTF_8)
 
         val firstBlock = hmacSha256(
@@ -245,10 +225,7 @@ internal class XiaomiAuthProtocol(
             concatenate(firstBlock, info, byteArrayOf(2))
         )
 
-        val material = concatenate(
-            firstBlock,
-            secondBlock
-        )
+        val material = concatenate(firstBlock, secondBlock)
 
         val result = SessionKeys(
             decryptionKey = material.copyOfRange(0, 16),
@@ -269,7 +246,6 @@ internal class XiaomiAuthProtocol(
         counter: Int,
         plaintext: ByteArray
     ): ByteArray {
-
         val nonce = ByteBuffer.allocate(12)
             .order(ByteOrder.LITTLE_ENDIAN)
             .put(nonce4)
@@ -292,9 +268,7 @@ internal class XiaomiAuthProtocol(
                 )
             )
 
-            val output = ByteArray(
-                cipher.getOutputSize(plaintext.size)
-            )
+            val output = ByteArray(cipher.getOutputSize(plaintext.size))
 
             var written = cipher.processBytes(
                 plaintext,
@@ -304,13 +278,8 @@ internal class XiaomiAuthProtocol(
                 0
             )
 
-            written += cipher.doFinal(
-                output,
-                written
-            )
-
+            written += cipher.doFinal(output, written)
             return output.copyOf(written)
-
         } catch (e: Exception) {
             throw IOException(
                 "AES-CCM 裝置資訊加密失敗：${e.message}",
@@ -323,20 +292,14 @@ internal class XiaomiAuthProtocol(
         key: ByteArray,
         data: ByteArray
     ): ByteArray {
-
         try {
-            val cipher = Cipher.getInstance(
-                "AES/CTR/NoPadding"
-            )
-
+            val cipher = Cipher.getInstance("AES/CTR/NoPadding")
             cipher.init(
                 Cipher.ENCRYPT_MODE,
                 SecretKeySpec(key, "AES"),
                 IvParameterSpec(key)
             )
-
             return cipher.doFinal(data)
-
         } catch (e: Exception) {
             throw IOException(
                 "AES-CTR 加解密失敗：${e.message}",
@@ -349,29 +312,19 @@ internal class XiaomiAuthProtocol(
         key: ByteArray,
         data: ByteArray
     ): ByteArray {
-
         val mac = Mac.getInstance("HmacSHA256")
-
-        mac.init(
-            SecretKeySpec(key, "HmacSHA256")
-        )
-
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
         return mac.doFinal(data)
     }
 
     private fun concatenate(vararg arrays: ByteArray): ByteArray {
         val output = ByteArrayOutputStream()
-
-        arrays.forEach {
-            output.write(it)
-        }
-
+        arrays.forEach { output.write(it) }
         return output.toByteArray()
     }
 }
 
 private object XiaomiProtoCodec {
-
     data class ParsedCommand(
         val type: Int,
         val subtype: Int?,
@@ -381,7 +334,6 @@ private object XiaomiProtoCodec {
     )
 
     fun buildPhoneNonceCommand(nonce: ByteArray): ByteArray {
-
         val phoneNonce = ProtoWriter()
             .bytes(1, nonce)
             .build()
@@ -401,7 +353,6 @@ private object XiaomiProtoCodec {
         encryptedNonces: ByteArray,
         encryptedDeviceInfo: ByteArray
     ): ByteArray {
-
         val authStep3 = ProtoWriter()
             .bytes(1, encryptedNonces)
             .bytes(2, encryptedDeviceInfo)
@@ -419,7 +370,6 @@ private object XiaomiProtoCodec {
     }
 
     fun parseCommand(data: ByteArray): ParsedCommand {
-
         val fields = parseFields(data)
 
         val type = fields.firstOrNull {
@@ -484,7 +434,6 @@ private object XiaomiProtoCodec {
     )
 
     private fun parseFields(data: ByteArray): List<ProtoField> {
-
         val result = mutableListOf<ProtoField>()
         var offset = 0
 
@@ -498,10 +447,7 @@ private object XiaomiProtoCodec {
                 }
 
                 val b = data[offset++].toInt() and 0xFF
-
-                value = value or (
-                    (b and 0x7F).toLong() shl shift
-                )
+                value = value or ((b and 0x7F).toLong() shl shift)
 
                 if ((b and 0x80) == 0) {
                     return value
@@ -514,7 +460,6 @@ private object XiaomiProtoCodec {
         }
 
         while (offset < data.size) {
-
             val tag = readVarint().toInt()
             val number = tag ushr 3
             val wireType = tag and 0x07
@@ -524,7 +469,6 @@ private object XiaomiProtoCodec {
             }
 
             when (wireType) {
-
                 0 -> {
                     result.add(
                         ProtoField(
@@ -539,11 +483,8 @@ private object XiaomiProtoCodec {
                     if (data.size - offset < 8) {
                         throw IOException("Protobuf Fixed64 不完整。")
                     }
-
                     offset += 8
-                    result.add(
-                        ProtoField(number, wireType)
-                    )
+                    result.add(ProtoField(number, wireType))
                 }
 
                 2 -> {
@@ -559,7 +500,6 @@ private object XiaomiProtoCodec {
                     )
 
                     offset += length.toInt()
-
                     result.add(
                         ProtoField(
                             number,
@@ -573,12 +513,8 @@ private object XiaomiProtoCodec {
                     if (data.size - offset < 4) {
                         throw IOException("Protobuf Fixed32 不完整。")
                     }
-
                     offset += 4
-
-                    result.add(
-                        ProtoField(number, wireType)
-                    )
+                    result.add(ProtoField(number, wireType))
                 }
 
                 else -> {
@@ -594,77 +530,41 @@ private object XiaomiProtoCodec {
 }
 
 private class ProtoWriter {
-
     private val output = ByteArrayOutputStream()
 
-    fun uint32(
-        field: Int,
-        value: Long
-    ): ProtoWriter {
-
-        writeVarint(
-            ((field shl 3) or 0).toLong()
-        )
-
+    fun uint32(field: Int, value: Long): ProtoWriter {
+        writeVarint(((field shl 3) or 0).toLong())
         writeVarint(value)
-
         return this
     }
 
-    fun bytes(
-        field: Int,
-        value: ByteArray
-    ): ProtoWriter {
-
-        writeVarint(
-            ((field shl 3) or 2).toLong()
-        )
-
+    fun bytes(field: Int, value: ByteArray): ProtoWriter {
+        writeVarint(((field shl 3) or 2).toLong())
         writeVarint(value.size.toLong())
         output.write(value)
-
         return this
     }
 
-    fun string(
-        field: Int,
-        value: String
-    ): ProtoWriter {
-        return bytes(
-            field,
-            value.toByteArray(Charsets.UTF_8)
-        )
+    fun string(field: Int, value: String): ProtoWriter {
+        return bytes(field, value.toByteArray(Charsets.UTF_8))
     }
 
-    fun fixed32(
-        field: Int,
-        value: Int
-    ): ProtoWriter {
-
-        writeVarint(
-            ((field shl 3) or 5).toLong()
-        )
-
+    fun fixed32(field: Int, value: Int): ProtoWriter {
+        writeVarint(((field shl 3) or 5).toLong())
         output.write(value and 0xFF)
         output.write((value ushr 8) and 0xFF)
         output.write((value ushr 16) and 0xFF)
         output.write((value ushr 24) and 0xFF)
-
         return this
     }
 
-    fun build(): ByteArray {
-        return output.toByteArray()
-    }
+    fun build(): ByteArray = output.toByteArray()
 
     private fun writeVarint(value: Long) {
         var remaining = value
 
         while ((remaining and -128L) != 0L) {
-            output.write(
-                ((remaining.toInt() and 0x7F) or 0x80)
-            )
-
+            output.write((remaining.toInt() and 0x7F) or 0x80)
             remaining = remaining ushr 7
         }
 
