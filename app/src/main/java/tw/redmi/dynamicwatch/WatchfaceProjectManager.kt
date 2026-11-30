@@ -524,22 +524,3 @@ class WatchfaceProjectManager(
         message = message
     )
 }
-  while (candidate.exists()) {
-            candidate = File(
-                projectDirectory,
-                "${safeName}_$index.zip"
-            )
-            index++
-        }
-
-        return candidate
-    }
-
-    private fun failure(
-        message: String
-    ) = ManagerResult(
-        success = false,
-        project = null,
-        message = message
-    )
-}
