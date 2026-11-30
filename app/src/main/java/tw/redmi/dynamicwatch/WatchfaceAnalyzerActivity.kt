@@ -93,6 +93,18 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             }
         }
 
+        val diffButton = Button(this).apply {
+            text = "BIN 差異分析器"
+            setOnClickListener {
+                startActivity(
+                    Intent(
+                        this@WatchfaceAnalyzerActivity,
+                        WatchfaceBinDiffActivity::class.java
+                    )
+                )
+            }
+        }
+
         statusText = TextView(this).apply {
             text = "等待匯入檔案"
             textSize = 15f
@@ -116,6 +128,13 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • 410 × 502 RGB565 原始影像候選辨識
                 • RGB565 Little / Big Endian 圖片預覽
                 • 原始檔案 HEX / ASCII 診斷
+
+                BIN 差異分析：
+                • 比較兩個 BIN 檔案
+                • 逐位元組 HEX 比較
+                • 找出不同資料區塊
+                • 統計差異 Bytes 和比例
+                • SHA-256 雜湊比對
 
                 檔案選擇：
                 • Android 系統選檔器
@@ -143,6 +162,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         root.addView(importButton)
         root.addView(fileManagerButton)
         root.addView(assetButton)
+        root.addView(diffButton)
         root.addView(statusText)
         root.addView(previewContainer)
         root.addView(resultText)
