@@ -97,6 +97,12 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        button("錶盤專案管理") {
+            startActivity(
+                Intent(this, WatchfaceProjectActivity::class.java)
+            )
+        }
+
         button("手錶藍牙診斷") {
             startActivity(
                 Intent(this, BluetoothDiagnosticActivity::class.java)
@@ -713,6 +719,4 @@ class GifPreviewView(
 
         if (isPlaying) {
             postInvalidateOnAnimation()
-        }
-    }
-}
+      
