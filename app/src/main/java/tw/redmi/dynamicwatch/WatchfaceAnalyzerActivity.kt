@@ -19,13 +19,26 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
     private lateinit var resultText: TextView
     private lateinit var statusText: TextView
     private lateinit var importButton: Button
+    private lateinit var fileManagerButton: Button
 
     private val maxFileSize = 64L * 1024L * 1024L
 
+    // Android 系統文件選擇器
     private val openBin =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) {
             uri: Uri? ->
             if (uri != null) analyzeFile(uri)
+        }
+
+    // 第三方文件管理器選擇器
+    private val openExternalFile =
+        registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val uri = result.data?.data
+                if (uri != null) analyzeFile(uri)
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -53,9 +66,16 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         }
 
         importButton = Button(this).apply {
-            text = "選擇錶盤 BIN 檔案"
+            text = "使用系統選檔器"
             setOnClickListener {
                 openBin.launch(arrayOf("*/*"))
+            }
+        }
+
+        fileManagerButton = Button(this).apply {
+            text = "使用第三方檔案管理器"
+            setOnClickListener {
+                openThirdPartyFileManager()
             }
         }
 
@@ -89,6 +109,10 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • 410 × 502 尺寸比例檢查
                 • 原始檔案 HEX / ASCII 診斷
 
+                檔案選擇：
+                • Android 系統選檔器
+                • 第三方檔案管理器
+
                 GIF 資源準備：
                 • GIF 影格抽取
                 • 410 × 502 尺寸轉換
@@ -109,6 +133,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         root.addView(title)
         root.addView(subtitle)
         root.addView(importButton)
+        root.addView(fileManagerButton)
         root.addView(assetButton)
         root.addView(statusText)
         root.addView(resultText)
@@ -121,8 +146,27 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         )
     }
 
+    private fun openThirdPartyFileManager() {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = "*/*"
+            addCategory(Intent.CATEGORY_OPENABLE)
+        }
+
+        val chooser = Intent.createChooser(
+            intent,
+            "選擇檔案管理器"
+        )
+
+        openExternalFile.launch(chooser)
+    }
+
+    private fun setImportButtonsEnabled(enabled: Boolean) {
+        importButton.isEnabled = enabled
+        fileManagerButton.isEnabled = enabled
+    }
+
     private fun analyzeFile(uri: Uri) {
-        importButton.isEnabled = false
+        setImportButtonsEnabled(false)
         statusText.text = "正在讀取錶盤檔案……"
         resultText.text = ""
 
@@ -139,14 +183,14 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                     }
 
                     resultText.text = formatReport(report)
-                    importButton.isEnabled = true
+                    setImportButtonsEnabled(true)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     statusText.text = "讀取失敗"
                     resultText.text =
                         "無法分析檔案：${e.message ?: "未知錯誤"}"
-                    importButton.isEnabled = true
+                    setImportButtonsEnabled(true)
                 }
             }
         }.start()
