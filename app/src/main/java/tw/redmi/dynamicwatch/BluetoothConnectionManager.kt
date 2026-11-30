@@ -555,9 +555,24 @@ class BluetoothConnectionManager(
 
             when (packet.type) {
                 XiaomiV2Transport.PACKET_NACK -> {
-                postStatus("收到 V2 NACK，Sequence=${packet.sequence}。")
-            }
-            XiaomiV2Transport.PACKET_ACK -> {
+                    val matched = transport.onNackReceived(
+                        packet.sequence,
+                        packet.payload
+                    )
+
+                    postStatus(
+                        if (matched) {
+                            "收到 V2 NACK，Sequence=${packet.sequence}。" +
+                                "已標記對應命令失敗，等待診斷。"
+                        } else {
+                            "收到未匹配的 V2 NACK，" +
+                                "Sequence=${packet.sequence}，" +
+                                "Payload=${packet.payload.size} Bytes。"
+                        }
+                    )
+                }
+
+                XiaomiV2Transport.PACKET_ACK -> {
                     if (packet.payload.isNotEmpty()) {
                         throw IOException(
                             "收到異常 ACK：${toHex(rawFrame)}"
@@ -592,14 +607,14 @@ class BluetoothConnectionManager(
                     val message = transport.decodeDataMessage(packet)
 
                     postStatus(
-                    "收到 V2 Data：Seq=${message.sequence}，" +
-                        "RawChannel=0x${message.rawChannel.toString(16).uppercase(Locale.ROOT)}，" +
-                        "Channel=${message.channel}，" +
-                        "Opcode=${message.opcode}，" +
-                        "Encrypted=${message.encrypted}，" +
-                        "WireBytes=${message.wireBodySize}，" +
-                        "DecodedBytes=${message.body.size}。"
-                )
+                        "收到 V2 Data：Seq=${message.sequence}，" +
+                            "RawChannel=0x${message.rawChannel.toString(16).uppercase(Locale.ROOT)}，" +
+                            "Channel=${message.channel}，" +
+                            "Opcode=${message.opcode}，" +
+                            "Encrypted=${message.encrypted}，" +
+                            "WireBytes=${message.wireBodySize}，" +
+                            "DecodedBytes=${message.body.size}。"
+                    )
 
                     postDataMessage(message)
                 }
@@ -792,78 +807,78 @@ class BluetoothConnectionManager(
     }
 
     @SuppressLint("MissingPermission")
-private fun createConnectedSocket(
-    device: BluetoothDevice
-): BluetoothSocket {
-    try {
-        val adapter = BluetoothAdapter.getDefaultAdapter()
-        if (adapter?.isDiscovering == true) {
-            adapter.cancelDiscovery()
-            postStatus("已停止藍牙搜尋，準備建立 SPP 連線。")
-        }
-    } catch (e: Exception) {
-        postStatus(
-            "停止藍牙搜尋失敗：${e.message ?: e.javaClass.simpleName}"
-        )
-    }
-
-    var secureError: Exception? = null
-    var candidate: BluetoothSocket? = null
-
-    try {
-        postStatus("正在嘗試安全 SPP 連線……")
-        candidate =
-            device.createRfcommSocketToServiceRecord(sppUuid)
-        activeSocket = candidate
-        connectWithTimeout(candidate)
-        postStatus("安全 SPP 連線成功。")
-        return candidate
-    } catch (e: Exception) {
-        secureError = e
+    private fun createConnectedSocket(
+        device: BluetoothDevice
+    ): BluetoothSocket {
         try {
-            candidate?.close()
-        } catch (_: Exception) {
-        }
-        activeSocket = null
-
-        if (manuallyStopped || closed.get()) {
-            throw IOException("連線已取消。")
-        }
-
-        postStatus(
-            "安全 SPP 失敗，改試不安全 SPP："
-                + (e.message ?: e.javaClass.simpleName)
-        )
-    }
-
-    candidate = null
-
-    try {
-        if (manuallyStopped || closed.get()) {
-            throw IOException("連線已取消。")
+            val adapter = BluetoothAdapter.getDefaultAdapter()
+            if (adapter?.isDiscovering == true) {
+                adapter.cancelDiscovery()
+                postStatus("已停止藍牙搜尋，準備建立 SPP 連線。")
+            }
+        } catch (e: Exception) {
+            postStatus(
+                "停止藍牙搜尋失敗：${e.message ?: e.javaClass.simpleName}"
+            )
         }
 
-        candidate =
-            device.createInsecureRfcommSocketToServiceRecord(sppUuid)
-        activeSocket = candidate
-        connectWithTimeout(candidate)
-        postStatus("不安全 SPP 備援連線成功。")
-        return candidate
-    } catch (e: Exception) {
+        var secureError: Exception? = null
+        var candidate: BluetoothSocket? = null
+
         try {
-            candidate?.close()
-        } catch (_: Exception) {
-        }
-        activeSocket = null
+            postStatus("正在嘗試安全 SPP 連線……")
+            candidate =
+                device.createRfcommSocketToServiceRecord(sppUuid)
+            activeSocket = candidate
+            connectWithTimeout(candidate)
+            postStatus("安全 SPP 連線成功。")
+            return candidate
+        } catch (e: Exception) {
+            secureError = e
+            try {
+                candidate?.close()
+            } catch (_: Exception) {
+            }
+            activeSocket = null
 
-        throw IOException(
-            "安全與不安全 SPP 均失敗。"
-                + "安全連線：${secureError?.message}；"
-                + "備援連線：${e.message}",
-            e
-        )
+            if (manuallyStopped || closed.get()) {
+                throw IOException("連線已取消。")
+            }
+
+            postStatus(
+                "安全 SPP 失敗，改試不安全 SPP："
+                    + (e.message ?: e.javaClass.simpleName)
+            )
+        }
+
+        candidate = null
+
+        try {
+            if (manuallyStopped || closed.get()) {
+                throw IOException("連線已取消。")
+            }
+
+            candidate =
+                device.createInsecureRfcommSocketToServiceRecord(sppUuid)
+            activeSocket = candidate
+            connectWithTimeout(candidate)
+            postStatus("不安全 SPP 備援連線成功。")
+            return candidate
+        } catch (e: Exception) {
+            try {
+                candidate?.close()
+            } catch (_: Exception) {
+            }
+            activeSocket = null
+
+            throw IOException(
+                "安全與不安全 SPP 均失敗。"
+                    + "安全連線：${secureError?.message}；"
+                    + "備援連線：${e.message}",
+                e
+            )
+        }
     }
-}
 
     @SuppressLint("MissingPermission")
     private fun connectWithTimeout(socket: BluetoothSocket) {
@@ -1157,3 +1172,5 @@ private fun createConnectedSocket(
         }
     }
 }
+
+         
