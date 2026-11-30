@@ -718,8 +718,5 @@ class GifPreviewView(
         onTimeChanged?.invoke(currentTimeMs)
 
         if (isPlaying) {
-            postInvalidateOnAnimation() 
-       }
-    }
-}
+            postInvalidateOnAnimation()
       
