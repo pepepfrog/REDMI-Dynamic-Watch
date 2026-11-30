@@ -69,7 +69,9 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
                 override fun onDisconnected(message: String) {
                     if (isFinishing || isDestroyed) return
+
                     appendDiagnostic("連線已結束\n$message")
+
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
@@ -77,7 +79,9 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
                 override fun onError(message: String) {
                     if (isFinishing || isDestroyed) return
+
                     appendDiagnostic("藍牙錯誤\n$message")
+
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
@@ -92,7 +96,9 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                         appendLine("========== Protobuf 資料解析 ==========")
                         appendLine("Sequence：${message.sequence}")
                         appendLine(
-                            "RawChannel：0x${message.rawChannel.toString(16).uppercase()}"
+                            "RawChannel：0x${
+                                message.rawChannel.toString(16).uppercase()
+                            }"
                         )
                         appendLine("Channel：${message.channel}")
                         appendLine("Opcode：${message.opcode}")
@@ -119,17 +125,14 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                             )
 
                             appendLine()
-                            appendLine("【Protobuf Fields】")
-
-                            command.fields.forEachIndexed { index, field ->
-                                appendLine("Field Index：$index")
-                                appendLine(formatField(field))
-                            }
+                            appendLine("【Protobuf Fields 與巢狀欄位】")
+                            appendLine(formatFields(command.fields))
 
                             appendLine()
                             append("Command 解析成功")
 
                         } catch (commandError: Exception) {
+
                             appendLine()
                             appendLine(
                                 "Command 結構解析未成功：${commandError.message}"
@@ -140,12 +143,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                                     XiaomiProtoParser.parseFields(message.body)
 
                                 appendLine()
-                                appendLine("【一般 Protobuf 欄位】")
-
-                                fields.forEachIndexed { index, field ->
-                                    appendLine("Field Index：$index")
-                                    appendLine(formatField(field))
-                                }
+                                appendLine("【一般 Protobuf 欄位與巢狀欄位】")
+                                appendLine(formatFields(fields))
 
                                 appendLine()
                                 append("Protobuf 欄位解析成功")
@@ -189,28 +188,53 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
     }
 
-    private fun formatField(
-        field: XiaomiProtoParser.Field
+    private fun formatFields(
+        fields: List<XiaomiProtoParser.Field>,
+        depth: Int = 0
     ): String {
         return buildString {
-            appendLine("Field Number：${field.number}")
-            appendLine("WireType：${field.wireType}")
+            fields.forEachIndexed { index, field ->
 
-            when {
-                field.varint != null -> {
-                    appendLine("Varint：${field.varint}")
+                val indent = "  ".repeat(depth)
+
+                appendLine("${indent}Field Index：$index")
+                appendLine("${indent}Field Number：${field.number}")
+                appendLine("${indent}WireType：${field.wireType}")
+
+                when {
+                    field.varint != null -> {
+                        appendLine("${indent}Varint：${field.varint}")
+                        appendLine(
+                            "${indent}Varint HEX：0x${
+                                field.varint.toString(16).uppercase()
+                            }"
+                        )
+                    }
+
+                    field.bytes != null -> {
+                        appendLine(
+                            "${indent}Bytes Length：${field.bytes.size}"
+                        )
+                        appendLine(
+                            "${indent}Bytes HEX：${formatHex(field.bytes)}"
+                        )
+                    }
+
+                    else -> {
+                        appendLine("${indent}Value：無資料")
+                    }
+                }
+
+                val nested = field.nestedFields
+
+                if (!nested.isNullOrEmpty()) {
+                    appendLine("${indent}【Nested Protobuf】")
                     appendLine(
-                        "Varint HEX：0x${field.varint.toString(16).uppercase()}"
+                        formatFields(
+                            fields = nested,
+                            depth = depth + 1
+                        )
                     )
-                }
-
-                field.bytes != null -> {
-                    appendLine("Bytes Length：${field.bytes.size}")
-                    appendLine("Bytes HEX：${formatHex(field.bytes)}")
-                }
-
-                else -> {
-                    appendLine("Value：無資料")
                 }
             }
         }.trimEnd()
@@ -318,6 +342,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             ) != PackageManager.PERMISSION_GRANTED
         ) {
             pendingAction = action
+
             permissionLauncher.launch(
                 Manifest.permission.BLUETOOTH_CONNECT
             )
@@ -369,6 +394,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                         "位址：${it.address}"
                 }
             }
+
         } catch (e: Exception) {
             resultText.text = "讀取裝置失敗：${e.message}"
         }
