@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-internal class XiaomiV2Transport(
+class XiaomiV2Transport internal constructor(
     private val output: OutputStream,
     private val authenticator: XiaomiAuthProtocol,
     initialSequence: Int = 0
@@ -63,8 +63,8 @@ internal class XiaomiV2Transport(
     }
 
     /**
-     * Wait for ACK of a previously sent Data packet.
-     * This must be called from a thread other than the Bluetooth read loop.
+     * 等待指定 Data Packet 的 ACK。
+     * 必須在 Bluetooth read loop 以外的執行緒呼叫。
      */
     fun awaitAck(sequence: Int, timeoutMs: Long = 5000L): Boolean {
         require(sequence in 0..255)
@@ -76,23 +76,33 @@ internal class XiaomiV2Transport(
         return try {
             future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
-            pendingAcks.remove(sequence, future)
             false
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IOException("等待 ACK 時執行緒遭到中斷。", e)
         } catch (e: Exception) {
             throw IOException("等待 ACK 失敗：${e.message}", e)
+        } finally {
+            pendingAcks.remove(sequence, future)
         }
     }
 
+    /**
+     * 收到 ACK 時只完成 Future，不立即移除。
+     * 避免 ACK 先於 awaitAck() 抵達時遺失紀錄。
+     */
     fun onAckReceived(sequence: Int) {
         require(sequence in 0..255)
-        pendingAcks.remove(sequence)?.complete(true)
+        pendingAcks[sequence]?.complete(true)
     }
 
     fun failPendingAcks(cause: Throwable? = null) {
         val error = cause ?: IOException("V2 傳輸連線已關閉。")
+
         pendingAcks.values.forEach {
             it.completeExceptionally(error)
         }
+
         pendingAcks.clear()
     }
 
@@ -103,10 +113,20 @@ internal class XiaomiV2Transport(
     }
 
     @Synchronized
-    fun sendSessionPacket(opcode: Int, payload: ByteArray = byteArrayOf()): Int {
+    fun sendSessionPacket(
+        opcode: Int,
+        payload: ByteArray = byteArrayOf()
+    ): Int {
         require(opcode in 0..255)
+
         val sequence = allocateSequence()
-        writeFrame(PACKET_SESSION, sequence, byteArrayOf(opcode.toByte()) + payload)
+
+        writeFrame(
+            PACKET_SESSION,
+            sequence,
+            byteArrayOf(opcode.toByte()) + payload
+        )
+
         return sequence
     }
 
@@ -115,15 +135,19 @@ internal class XiaomiV2Transport(
             throw IOException("V2 封包長度不足。")
         }
 
-        if (frame[0] != 0xA5.toByte() || frame[1] != 0xA5.toByte()) {
+        if (
+            frame[0] != 0xA5.toByte() ||
+            frame[1] != 0xA5.toByte()
+        ) {
             throw IOException("V2 封包標頭錯誤。")
         }
 
         val type = frame[2].toInt() and 0x0F
         val sequence = frame[3].toInt() and 0xFF
+
         val payloadLength =
             (frame[4].toInt() and 0xFF) or
-                ((frame[5].toInt() and 0xFF) shl 8)
+            ((frame[5].toInt() and 0xFF) shl 8)
 
         if (frame.size != HEADER_SIZE + payloadLength) {
             throw IOException("V2 封包長度不符。")
@@ -131,9 +155,13 @@ internal class XiaomiV2Transport(
 
         val expectedCrc =
             (frame[6].toInt() and 0xFF) or
-                ((frame[7].toInt() and 0xFF) shl 8)
+            ((frame[7].toInt() and 0xFF) shl 8)
 
-        val payload = frame.copyOfRange(HEADER_SIZE, frame.size)
+        val payload = frame.copyOfRange(
+            HEADER_SIZE,
+            frame.size
+        )
+
         if (crc16Arc(payload) != expectedCrc) {
             throw IOException("V2 CRC16 校驗失敗。")
         }
@@ -146,7 +174,11 @@ internal class XiaomiV2Transport(
             throw IOException("ACK 封包不應包含 Payload。")
         }
 
-        return Packet(type, sequence, payload)
+        return Packet(
+            type = type,
+            sequence = sequence,
+            payload = payload
+        )
     }
 
     fun decodeDataMessage(packet: Packet): DataMessage {
@@ -160,17 +192,36 @@ internal class XiaomiV2Transport(
 
         val channel = packet.payload[0].toInt() and 0x0F
         val opcode = packet.payload[1].toInt() and 0xFF
-        val body = packet.payload.copyOfRange(2, packet.payload.size)
+
+        val body = packet.payload.copyOfRange(
+            2,
+            packet.payload.size
+        )
 
         return when (opcode) {
-            OPCODE_PLAINTEXT -> DataMessage(channel, opcode, body, false)
-            OPCODE_ENCRYPTED -> DataMessage(
-                channel,
-                opcode,
-                authenticator.decryptV2Message(body),
-                true
-            )
-            else -> throw IOException("不支援的 V2 Data Opcode：$opcode。")
+            OPCODE_PLAINTEXT -> {
+                DataMessage(
+                    channel = channel,
+                    opcode = opcode,
+                    body = body,
+                    encrypted = false
+                )
+            }
+
+            OPCODE_ENCRYPTED -> {
+                DataMessage(
+                    channel = channel,
+                    opcode = opcode,
+                    body = authenticator.decryptV2Message(body),
+                    encrypted = true
+                )
+            }
+
+            else -> {
+                throw IOException(
+                    "不支援的 V2 Data Opcode：$opcode。"
+                )
+            }
         }
     }
 
@@ -184,6 +235,13 @@ internal class XiaomiV2Transport(
         }
 
         val sequence = allocateSequence()
+
+        if (pendingAcks.containsKey(sequence)) {
+            throw IOException(
+                "Sequence=$sequence 尚有未完成的 ACK。"
+            )
+        }
+
         val future = CompletableFuture<Boolean>()
         pendingAcks[sequence] = future
 
@@ -191,10 +249,13 @@ internal class XiaomiV2Transport(
             writeFrame(
                 PACKET_DATA,
                 sequence,
-                byteArrayOf(channel.toByte(), opcode.toByte()) + body
+                byteArrayOf(
+                    channel.toByte(),
+                    opcode.toByte()
+                ) + body
             )
         } catch (e: Exception) {
-            pendingAcks.remove(sequence)
+            pendingAcks.remove(sequence, future)
             future.completeExceptionally(e)
             throw e
         }
@@ -203,8 +264,15 @@ internal class XiaomiV2Transport(
     }
 
     @Synchronized
-    private fun writeFrame(type: Int, sequence: Int, payload: ByteArray) {
-        output.write(encodeFrame(type, sequence, payload))
+    private fun writeFrame(
+        type: Int,
+        sequence: Int,
+        payload: ByteArray
+    ) {
+        output.write(
+            encodeFrame(type, sequence, payload)
+        )
+
         output.flush()
     }
 
@@ -220,8 +288,10 @@ internal class XiaomiV2Transport(
 
     private fun crc16Arc(data: ByteArray): Int {
         var crc = 0
+
         for (byte in data) {
             crc = crc xor (byte.toInt() and 0xFF)
+
             repeat(8) {
                 crc = if ((crc and 1) != 0) {
                     (crc ushr 1) xor 0xA001
@@ -230,10 +300,15 @@ internal class XiaomiV2Transport(
                 }
             }
         }
+
         return crc and 0xFFFF
     }
 
-    private fun encodeFrame(type: Int, sequence: Int, payload: ByteArray): ByteArray {
+    private fun encodeFrame(
+        type: Int,
+        sequence: Int,
+        payload: ByteArray
+    ): ByteArray {
         require(type in 0..15)
         require(sequence in 0..255)
         require(payload.size <= MAX_PAYLOAD_SIZE)
@@ -251,6 +326,7 @@ internal class XiaomiV2Transport(
         frame[7] = ((crc shr 8) and 0xFF).toByte()
 
         payload.copyInto(frame, HEADER_SIZE)
+
         return frame
     }
 }
