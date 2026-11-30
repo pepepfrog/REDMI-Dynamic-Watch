@@ -4,12 +4,14 @@ package tw.redmi.dynamicwatch
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.SocketTimeoutException
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -47,6 +49,7 @@ class BluetoothConnectionManager(
     private val connectTimeoutMs = 15000L
     private val readTimeoutMs = 10000L
     private val sessionTimeoutMs = 30000L
+    private val authTimeoutMs = 15000L
     private val maxReconnectAttempts = 3
 
     private val versionRequest = byteArrayOf(
@@ -55,19 +58,33 @@ class BluetoothConnectionManager(
         0x00, 0x00, 0x00, 0xEF.toByte()
     )
 
-    fun connect(device: BluetoothDevice) {
-        if (closed.get() || connecting) return
+    fun connect(
+        device: BluetoothDevice,
+        authKey: ByteArray
+    ) {
+
+        if (closed.get() || connecting) {
+            authKey.fill(0)
+            return
+        }
+
+        val keyCopy = authKey.copyOf()
+        authKey.fill(0)
 
         manuallyStopped = false
         connecting = true
 
         try {
             executor.execute {
-                connectLoop(device)
+                connectLoop(device, keyCopy)
             }
         } catch (e: RejectedExecutionException) {
             connecting = false
-            postError("無法啟動藍牙連線工作：${e.message}")
+            keyCopy.fill(0)
+
+            postError(
+                "無法啟動藍牙連線工作：${e.message}"
+            )
         }
     }
 
@@ -97,60 +114,79 @@ class BluetoothConnectionManager(
         executor.shutdownNow()
     }
 
-    private fun connectLoop(device: BluetoothDevice) {
+    private fun connectLoop(
+        device: BluetoothDevice,
+        authKey: ByteArray
+    ) {
+
         var attempt = 0
-
         var finalError = "連線中斷。"
+        var authRejected = false
 
-        while (
-            !manuallyStopped &&
-            !closed.get() &&
-            attempt < maxReconnectAttempts
-        ) {
-            attempt++
+        try {
+            while (
+                !manuallyStopped &&
+                !closed.get() &&
+                attempt < maxReconnectAttempts
+            ) {
 
-            try {
-                postStatus(
-                    if (attempt == 1) {
-                        "正在建立 SPP 連線……"
-                    } else {
-                        "正在重新連線（$attempt/$maxReconnectAttempts）……"
+                attempt++
+
+                try {
+                    postStatus(
+                        if (attempt == 1) {
+                            "正在建立 SPP 連線……"
+                        } else {
+                            "正在重新連線（$attempt/$maxReconnectAttempts）……"
+                        }
+                    )
+
+                    connectAndMaintain(
+                        device,
+                        authKey
+                    )
+
+                    if (manuallyStopped || closed.get()) {
+                        break
                     }
-                )
 
-                connectAndMaintain(device)
+                    finalError = "藍牙連線已中斷。"
+
+                } catch (e: XiaomiAuthenticationException) {
+                    finalError = e.message
+                        ?: "身分認證遭拒。"
+
+                    authRejected = true
+                    break
+
+                } catch (e: Exception) {
+                    finalError =
+                        "${e.javaClass.simpleName}：${e.message ?: "未知錯誤"}"
+                }
+
+                closeActiveSocket()
 
                 if (manuallyStopped || closed.get()) {
                     break
                 }
 
-                finalError = "藍牙連線已中斷。"
+                if (attempt < maxReconnectAttempts) {
+                    postStatus(
+                        "連線中斷，2 秒後重新連線（$attempt/$maxReconnectAttempts）……"
+                    )
 
-            } catch (e: Exception) {
-                finalError =
-                    "${e.javaClass.simpleName}：${e.message ?: "未知錯誤"}"
-            }
-
-            closeActiveSocket()
-
-            if (manuallyStopped || closed.get()) {
-                break
-            }
-
-            if (attempt < maxReconnectAttempts) {
-                postStatus(
-                    "連線中斷，2 秒後重新連線（$attempt/$maxReconnectAttempts）……"
-                )
-
-                try {
-                    Thread.sleep(2000)
-                } catch (_: InterruptedException) {
-                    break
+                    try {
+                        Thread.sleep(2000)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
             }
-        }
 
-        connecting = false
+        } finally {
+            connecting = false
+            authKey.fill(0)
+        }
 
         if (closed.get()) {
             return
@@ -158,18 +194,36 @@ class BluetoothConnectionManager(
 
         if (manuallyStopped) {
             postDisconnected("已手動中斷藍牙連線。")
+        } else if (authRejected) {
+            postError(
+                "身份認證失敗：$finalError\n\n" +
+                "已停止重試，請確認 Auth Key 及手錶相容性。"
+            )
         } else {
             postError(
-                "連線失敗：$finalError\n\n已停止自動重連。"
+                "連線失敗：$finalError\n\n" +
+                "已停止自動重連。"
             )
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun connectAndMaintain(device: BluetoothDevice) {
-        val socket = device.createRfcommSocketToServiceRecord(sppUuid)
+    private fun connectAndMaintain(
+        device: BluetoothDevice,
+        authKey: ByteArray
+    ) {
+
+        val socket =
+            device.createRfcommSocketToServiceRecord(sppUuid)
 
         activeSocket = socket
+
+        val authenticator = XiaomiAuthProtocol(
+            authKey = authKey,
+            phoneName = Build.MODEL,
+            apiLevel = Build.VERSION.SDK_INT,
+            language = Locale.getDefault().language
+        )
 
         try {
             if (manuallyStopped || closed.get()) {
@@ -182,7 +236,9 @@ class BluetoothConnectionManager(
                 throw IOException("連線已取消。")
             }
 
-            postStatus("SPP 已連線，正在查詢協定版本……")
+            postStatus(
+                "SPP 已連線，正在查詢協定版本……"
+            )
 
             val input = socket.inputStream
             val output = socket.outputStream
@@ -190,7 +246,10 @@ class BluetoothConnectionManager(
             output.write(versionRequest)
             output.flush()
 
-            val versionFrame = readV1Frame(input, socket)
+            val versionFrame = readV1Frame(
+                input,
+                socket
+            )
 
             val version = parseVersion(versionFrame)
                 ?: throw IOException(
@@ -222,22 +281,90 @@ class BluetoothConnectionManager(
                 throw IOException("連線已取消。")
             }
 
+            postStatus(
+                "V2 Session 已建立，準備開始身分認證……"
+            )
+
+            val phoneNonce = authenticator.createPhoneNonce()
+
+            val phoneNonceCommand =
+                authenticator.buildPhoneNonceCommand(phoneNonce)
+
+            sendV2AuthCommand(
+                output,
+                sequence = 0,
+                command = phoneNonceCommand
+            )
+
+            postStatus(
+                "已發送 Phone Nonce，等待手錶回覆……"
+            )
+
+            val watchNonceResponse = waitForAuthReply(
+                input,
+                output,
+                socket,
+                authenticator,
+                expectedStep = 26
+            )
+
+            postStatus(
+                "已收到 Watch Nonce，正在驗證 HMAC……"
+            )
+
+            val authConfirmCommand =
+                authenticator.buildAuthConfirmation(
+                    phoneNonce,
+                    watchNonceResponse
+                )
+
+            sendV2AuthCommand(
+                output,
+                sequence = 1,
+                command = authConfirmCommand
+            )
+
+            postStatus(
+                "HMAC 驗證通過，已發送 Auth Confirm，等待手錶確認……"
+            )
+
+            val authResult = waitForAuthReply(
+                input,
+                output,
+                socket,
+                authenticator,
+                expectedStep = 27
+            )
+
+            if (!authenticator.isAuthSuccessReply(authResult)) {
+                throw XiaomiAuthenticationException(
+                    "手錶沒有確認身分認證。"
+                )
+            }
+
+            if (manuallyStopped || closed.get()) {
+                throw IOException("連線已取消。")
+            }
+
             postConnected(
                 version,
                 toHex(sessionResult)
             )
 
             postStatus(
-                "V2 Session 已收到 Response，維持藍牙連線中。"
+                "V2 Session 與身分認證完成，維持加密連線中。"
             )
 
             readLoop(
                 input,
                 output,
-                socket
+                socket,
+                authenticator
             )
 
         } finally {
+            authenticator.clear()
+
             try {
                 socket.close()
             } catch (_: Exception) {
@@ -249,12 +376,173 @@ class BluetoothConnectionManager(
         }
     }
 
+    private fun sendV2AuthCommand(
+        output: OutputStream,
+        sequence: Int,
+        command: ByteArray
+    ) {
+
+        // Authentication channel = 1, plaintext opcode = 1.
+        val payload = byteArrayOf(
+            0x01,
+            0x01
+        ) + command
+
+        val frame = encodeV2Frame(
+            packetType = 3,
+            sequence = sequence,
+            payload = payload
+        )
+
+        output.write(frame)
+        output.flush()
+    }
+
+    private fun waitForAuthReply(
+        input: InputStream,
+        output: OutputStream,
+        socket: BluetoothSocket,
+        authenticator: XiaomiAuthProtocol,
+        expectedStep: Int
+    ): ByteArray {
+
+        val deadline =
+            System.currentTimeMillis() + authTimeoutMs
+
+        while (
+            System.currentTimeMillis() < deadline &&
+            !manuallyStopped &&
+            !closed.get()
+        ) {
+
+            val remaining =
+                (deadline - System.currentTimeMillis())
+                    .coerceAtLeast(1L)
+
+            val frame = readV2Frame(
+                input,
+                socket,
+                timeoutMs = remaining
+            )
+
+            val type = frame[2].toInt() and 0x0F
+            val sequence = frame[3].toInt() and 0xFF
+            val payload = frame.copyOfRange(8, frame.size)
+
+            when (type) {
+
+                1 -> {
+                    if (payload.isNotEmpty()) {
+                        throw IOException(
+                            "收到異常 ACK：${toHex(frame)}"
+                        )
+                    }
+                }
+
+                2 -> {
+                    val opcode = payload.firstOrNull()
+                        ?.toInt()
+                        ?.and(0xFF) ?: -1
+
+                    if (opcode == 3) {
+                        throw IOException(
+                            "手錶要求停止 V2 Session。"
+                        )
+                    }
+                }
+
+                3 -> {
+                    if (payload.size < 2) {
+                        throw IOException(
+                            "認證 Data 封包長度不足。"
+                        )
+                    }
+
+                    // Acknowledge every received V2 Data packet.
+                    output.write(
+                        encodeV2Frame(
+                            packetType = 1,
+                            sequence = sequence,
+                            payload = byteArrayOf()
+                        )
+                    )
+                    output.flush()
+
+                    val rawChannel =
+                        payload[0].toInt() and 0x0F
+
+                    val opcode =
+                        payload[1].toInt() and 0xFF
+
+                    if (rawChannel != 1) {
+                        continue
+                    }
+
+                    val body = payload.copyOfRange(
+                        2,
+                        payload.size
+                    )
+
+                    val command = when (opcode) {
+
+                        1 -> body
+
+                        2 -> authenticator.decryptV2Message(body)
+
+                        else -> {
+                            throw IOException(
+                                "未知 V2 Data Opcode：$opcode"
+                            )
+                        }
+                    }
+
+                    if (
+                        expectedStep == 26 &&
+                        authenticator.isWatchNonceReply(command)
+                    ) {
+                        return command
+                    }
+
+                    if (
+                        expectedStep == 27 &&
+                        authenticator.isAuthSuccessReply(command)
+                    ) {
+                        return command
+                    }
+
+                    if (authenticator.isAuthFailureReply(command)) {
+                        throw XiaomiAuthenticationException(
+                            "手錶回報身份認證失敗。"
+                        )
+                    }
+                }
+
+                else -> {
+                    throw IOException(
+                        "未知 V2 Packet Type：$type"
+                    )
+                }
+            }
+        }
+
+        throw SocketTimeoutException(
+            if (expectedStep == 26) {
+                "等待 Watch Nonce 超過 15 秒。"
+            } else {
+                "等待 Auth Result 超過 15 秒。"
+            }
+        )
+    }
+
     private fun readLoop(
         input: InputStream,
         output: OutputStream,
-        socket: BluetoothSocket
+        socket: BluetoothSocket,
+        authenticator: XiaomiAuthProtocol
     ) {
+
         while (!manuallyStopped && !closed.get()) {
+
             val frame = readV2Frame(
                 input,
                 socket,
@@ -266,6 +554,7 @@ class BluetoothConnectionManager(
             val payload = frame.copyOfRange(8, frame.size)
 
             when (type) {
+
                 1 -> {
                     if (payload.isNotEmpty()) {
                         throw IOException(
@@ -305,18 +594,46 @@ class BluetoothConnectionManager(
                 }
 
                 3 -> {
-                    val ack = encodeV2Frame(
-                        packetType = 1,
-                        sequence = sequence,
-                        payload = byteArrayOf()
+                    output.write(
+                        encodeV2Frame(
+                            packetType = 1,
+                            sequence = sequence,
+                            payload = byteArrayOf()
+                        )
                     )
-
-                    output.write(ack)
                     output.flush()
 
-                    postStatus(
-                        "收到 Data 封包，已回覆 ACK（序號 $sequence）。"
-                    )
+                    if (payload.size < 2) {
+                        throw IOException(
+                            "V2 Data 封包長度不足。"
+                        )
+                    }
+
+                    val rawChannel =
+                        payload[0].toInt() and 0x0F
+
+                    val opcode =
+                        payload[1].toInt() and 0xFF
+
+                    if (rawChannel == 1 && opcode == 2) {
+                        val encryptedBody = payload.copyOfRange(
+                            2,
+                            payload.size
+                        )
+
+                        authenticator.decryptV2Message(
+                            encryptedBody
+                        )
+
+                        postStatus(
+                            "收到已加密的 Protobuf 封包，解密驗證通過。"
+                        )
+
+                    } else {
+                        postStatus(
+                            "收到 V2 Data，Channel=$rawChannel，Opcode=$opcode。"
+                        )
+                    }
                 }
 
                 else -> {
@@ -343,10 +660,14 @@ class BluetoothConnectionManager(
             !closed.get()
         ) {
 
+            val remaining =
+                (deadline - System.currentTimeMillis())
+                    .coerceAtLeast(1L)
+
             val frame = readV2Frame(
                 input,
                 socket,
-                readTimeoutMs
+                timeoutMs = remaining
             )
 
             val type = frame[2].toInt() and 0x0F
@@ -401,13 +722,13 @@ class BluetoothConnectionManager(
                 }
 
                 3 -> {
-                    val ack = encodeV2Frame(
-                        packetType = 1,
-                        sequence = sequence,
-                        payload = byteArrayOf()
+                    output.write(
+                        encodeV2Frame(
+                            packetType = 1,
+                            sequence = sequence,
+                            payload = byteArrayOf()
+                        )
                     )
-
-                    output.write(ack)
                     output.flush()
                 }
 
@@ -425,22 +746,19 @@ class BluetoothConnectionManager(
     }
 
     private fun buildSessionStartRequest(): ByteArray {
+
         val payload = byteArrayOf(
             0x01,
 
-            // Version 1.0.0
             0x01, 0x03, 0x00,
             0x01, 0x00, 0x00,
 
-            // Maximum packet size: 64512
             0x02, 0x02, 0x00,
             0x00, 0xFC.toByte(),
 
-            // Transmission window: 32
             0x03, 0x02, 0x00,
             0x20, 0x00,
 
-            // Send timeout: 10000ms
             0x04, 0x02, 0x00,
             0x10, 0x27
         )
@@ -572,7 +890,6 @@ class BluetoothConnectionManager(
         if (count == 0) return byteArrayOf()
 
         val result = ByteArray(count)
-
         var offset = 0
 
         val timedOut = AtomicBoolean(false)
@@ -594,7 +911,6 @@ class BluetoothConnectionManager(
         }
 
         try {
-
             while (offset < count) {
 
                 val read = try {
@@ -607,7 +923,7 @@ class BluetoothConnectionManager(
 
                     if (timedOut.get()) {
                         throw SocketTimeoutException(
-                            "讀取手錶資料超過 ${timeoutMs / 1000} 秒。"
+                            "讀取手錶資料逾時。"
                         )
                     }
 
@@ -630,7 +946,6 @@ class BluetoothConnectionManager(
             }
 
         } finally {
-
             if (timeoutMs > 0) {
                 handler.removeCallbacks(timeoutTask)
             }
@@ -692,14 +1007,8 @@ class BluetoothConnectionManager(
     private fun parseVersion(frame: ByteArray): Int? {
 
         if (frame.size < 11) return null
-
-        if (frame.last() != 0xEF.toByte()) {
-            return null
-        }
-
-        if ((frame[3].toInt() and 0xFF) != 0) {
-            return null
-        }
+        if (frame.last() != 0xEF.toByte()) return null
+        if ((frame[3].toInt() and 0xFF) != 0) return null
 
         val flags = frame[4].toInt() and 0xFF
 
@@ -708,18 +1017,12 @@ class BluetoothConnectionManager(
             ((frame[6].toInt() and 0xFF) shl 8)
 
         if (payloadSize < 4) return null
-
-        if (frame.size != 8 + payloadSize) {
-            return null
-        }
+        if (frame.size != 8 + payloadSize) return null
 
         val opcode = frame[7].toInt() and 0xFF
 
         if (opcode != 1) return null
-
-        if ((flags and 0x40) != 0) {
-            return null
-        }
+        if ((flags and 0x40) != 0) return null
 
         return frame[10].toInt() and 0xFF
     }
@@ -781,17 +1084,13 @@ class BluetoothConnectionManager(
         if (
             frame[0] != 0xA5.toByte() ||
             frame[1] != 0xA5.toByte()
-        ) {
-            return false
-        }
+        ) return false
 
         val payloadSize =
             (frame[4].toInt() and 0xFF) or
             ((frame[5].toInt() and 0xFF) shl 8)
 
-        if (frame.size != 8 + payloadSize) {
-            return false
-        }
+        if (frame.size != 8 + payloadSize) return false
 
         val givenCrc =
             (frame[6].toInt() and 0xFF) or
@@ -810,11 +1109,9 @@ class BluetoothConnectionManager(
         var crc = 0
 
         for (byte in data) {
-
             crc = crc xor (byte.toInt() and 0xFF)
 
             repeat(8) {
-
                 crc = if ((crc and 1) != 0) {
                     (crc ushr 1) xor 0xA001
                 } else {
@@ -827,7 +1124,6 @@ class BluetoothConnectionManager(
     }
 
     private fun closeActiveSocket() {
-
         try {
             activeSocket?.close()
         } catch (_: Exception) {
@@ -875,10 +1171,7 @@ class BluetoothConnectionManager(
     }
 
     private fun toHex(bytes: ByteArray): String {
-
-        if (bytes.isEmpty()) {
-            return "(沒有資料)"
-        }
+        if (bytes.isEmpty()) return "(沒有資料)"
 
         return bytes.joinToString(" ") {
             "%02X".format(it.toInt() and 0xFF)
