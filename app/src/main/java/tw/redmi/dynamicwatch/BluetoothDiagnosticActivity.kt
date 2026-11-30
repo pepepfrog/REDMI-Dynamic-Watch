@@ -221,7 +221,6 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
                 socket = activeSocket
                 activeSocket.connect()
-                activeSocket.soTimeout = 10000
 
                 val input = activeSocket.inputStream
                 val output = activeSocket.outputStream
