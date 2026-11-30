@@ -2,6 +2,7 @@
 package tw.redmi.dynamicwatch
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.os.Build
@@ -255,7 +256,7 @@ class BluetoothConnectionManager(
         device: BluetoothDevice,
         authKey: ByteArray
     ) {
-        val socket = device.createRfcommSocketToServiceRecord(sppUuid)
+        val socket = createConnectedSocket(device)
         activeSocket = socket
 
         val authenticator = XiaomiAuthProtocol(
@@ -271,8 +272,6 @@ class BluetoothConnectionManager(
             if (manuallyStopped || closed.get()) {
                 throw IOException("連線已取消。")
             }
-
-            connectWithTimeout(socket)
 
             if (manuallyStopped || closed.get()) {
                 throw IOException("連線已取消。")
@@ -785,6 +784,80 @@ class BluetoothConnectionManager(
 
         return true
     }
+
+    @SuppressLint("MissingPermission")
+private fun createConnectedSocket(
+    device: BluetoothDevice
+): BluetoothSocket {
+    try {
+        val adapter = BluetoothAdapter.getDefaultAdapter()
+        if (adapter?.isDiscovering == true) {
+            adapter.cancelDiscovery()
+            postStatus("已停止藍牙搜尋，準備建立 SPP 連線。")
+        }
+    } catch (e: Exception) {
+        postStatus(
+            "停止藍牙搜尋失敗：${e.message ?: e.javaClass.simpleName}"
+        )
+    }
+
+    var secureError: Exception? = null
+    var candidate: BluetoothSocket? = null
+
+    try {
+        postStatus("正在嘗試安全 SPP 連線……")
+        candidate =
+            device.createRfcommSocketToServiceRecord(sppUuid)
+        activeSocket = candidate
+        connectWithTimeout(candidate)
+        postStatus("安全 SPP 連線成功。")
+        return candidate
+    } catch (e: Exception) {
+        secureError = e
+        try {
+            candidate?.close()
+        } catch (_: Exception) {
+        }
+        activeSocket = null
+
+        if (manuallyStopped || closed.get()) {
+            throw IOException("連線已取消。")
+        }
+
+        postStatus(
+            "安全 SPP 失敗，改試不安全 SPP："
+                + (e.message ?: e.javaClass.simpleName)
+        )
+    }
+
+    candidate = null
+
+    try {
+        if (manuallyStopped || closed.get()) {
+            throw IOException("連線已取消。")
+        }
+
+        candidate =
+            device.createInsecureRfcommSocketToServiceRecord(sppUuid)
+        activeSocket = candidate
+        connectWithTimeout(candidate)
+        postStatus("不安全 SPP 備援連線成功。")
+        return candidate
+    } catch (e: Exception) {
+        try {
+            candidate?.close()
+        } catch (_: Exception) {
+        }
+        activeSocket = null
+
+        throw IOException(
+            "安全與不安全 SPP 均失敗。"
+                + "安全連線：${secureError?.message}；"
+                + "備援連線：${e.message}",
+            e
+        )
+    }
+}
 
     @SuppressLint("MissingPermission")
     private fun connectWithTimeout(socket: BluetoothSocket) {
