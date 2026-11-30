@@ -1,0 +1,234 @@
+
+name: Fix Bluetooth SPP Connection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout development branch
+        uses: actions/checkout@v4
+        with:
+          ref: v1.3-development
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Patch BluetoothConnectionManager
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path(
+              "app/src/main/java/tw/redmi/dynamicwatch/"
+              "BluetoothConnectionManager.kt"
+          )
+          s = p.read_text(encoding="utf-8")
+          original = s
+
+          def replace_once(old, new, label):
+              global s
+              count = s.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"Patch stopped: {label}; expected 1 match, got {count}"
+                  )
+              s = s.replace(old, new, 1)
+              print("Applied:", label)
+
+          replace_once(
+              "import android.bluetooth.BluetoothDevice\n",
+              "import android.bluetooth.BluetoothAdapter\n"
+              "import android.bluetooth.BluetoothDevice\n",
+              "BluetoothAdapter import"
+          )
+
+          replace_once(
+              """        val socket = device.createRfcommSocketToServiceRecord(sppUuid)
+                  activeSocket = socket
+          """.replace("                  ", "        "),
+              """        val socket = createConnectedSocket(device)
+                  activeSocket = socket
+          """.replace("                  ", "        "),
+              "SPP connection fallback"
+          )
+
+          replace_once(
+              """            connectWithTimeout(socket)
+
+                      if (manuallyStopped || closed.get()) {
+          """.replace("                      ", "            "),
+              """            if (manuallyStopped || closed.get()) {
+          """,
+              "remove duplicate socket connect"
+          )
+
+          replace_once(
+              """            val version = parseVersion(versionFrame)
+                      ?: throw IOException(
+                          "無法解析 SPP 版本回覆：${toHex(versionFrame)}"
+                      )
+          """.replace("                      ", "            "),
+              """            postStatus("SPP 原始版本封包：${toHex(versionFrame)}")
+
+                      val version = parseVersion(versionFrame)
+                          ?: throw IOException(
+                              "無法解析 SPP 版本回覆：${toHex(versionFrame)}"
+                          )
+
+                      postStatus(
+                          "手錶回報 SPP V$version；正在依照已知相容流程判斷 V2 Session。"
+                      )
+          """.replace("                      ", "            "),
+              "protocol version diagnostics"
+          )
+
+          replace_once(
+              """            when (type) {
+                          1 -> {
+                              if (payload.isNotEmpty()) {
+          """.replace("                          ", "            "),
+              """            when (type) {
+                          0 -> {
+                              throw IOException(
+                                  "收到 V2 NACK，手錶要求重送 Sequence=$sequence；封包：${toHex(frame)}"
+                              )
+                          }
+
+                          1 -> {
+                              if (payload.isNotEmpty()) {
+          """.replace("                          ", "            "),
+              "authentication NACK diagnostics"
+          )
+
+          replace_once(
+              """                1 -> {
+                              if (payload.isNotEmpty()) {
+                                  throw IOException(
+                                      "ACK Payload 異常：${toHex(frame)}"
+                                  )
+                              }
+                          }
+
+                          2 -> {
+          """.replace("                          ", "            "),
+              """                0 -> {
+                              throw IOException(
+                                  "Session 階段收到 V2 NACK：${toHex(frame)}"
+                              )
+                          }
+
+                          1 -> {
+                              if (payload.isNotEmpty()) {
+                                  throw IOException(
+                                      "ACK Payload 異常：${toHex(frame)}"
+                                  )
+                              }
+                              postStatus("Session 階段收到 ACK，Sequence=$sequence。")
+                          }
+
+                          2 -> {
+          """.replace("                          ", "            "),
+              "session NACK diagnostics"
+          )
+
+          helper = '''
+              @SuppressLint("MissingPermission")
+              private fun createConnectedSocket(
+                  device: BluetoothDevice
+              ): BluetoothSocket {
+                  try {
+                      val adapter = BluetoothAdapter.getDefaultAdapter()
+                      if (adapter?.isDiscovering == true) {
+                          adapter.cancelDiscovery()
+                          postStatus("已停止藍牙搜尋，準備建立 SPP 連線。")
+                      }
+                  } catch (e: Exception) {
+                      postStatus(
+                          "停止藍牙搜尋失敗：${e.message ?: e.javaClass.simpleName}"
+                      )
+                  }
+
+                  var secureError: Exception? = null
+
+                  try {
+                      postStatus("正在嘗試安全 SPP 連線……")
+                      val secure = device.createRfcommSocketToServiceRecord(sppUuid)
+                      activeSocket = secure
+                      connectWithTimeout(secure)
+                      postStatus("安全 SPP 連線成功。")
+                      return secure
+                  } catch (e: Exception) {
+                      secureError = e
+                      try {
+                          activeSocket?.close()
+                      } catch (_: Exception) {
+                      }
+                      activeSocket = null
+
+                      if (manuallyStopped || closed.get()) {
+                          throw IOException("連線已取消。")
+                      }
+
+                      postStatus(
+                          "安全 SPP 失敗，改試不安全 SPP：${e.message ?: e.javaClass.simpleName}"
+                      )
+                  }
+
+                  try {
+                      val insecure =
+                          device.createInsecureRfcommSocketToServiceRecord(sppUuid)
+                      activeSocket = insecure
+                      connectWithTimeout(insecure)
+                      postStatus("不安全 SPP 備援連線成功。")
+                      return insecure
+                  } catch (e: Exception) {
+                      try {
+                          activeSocket?.close()
+                      } catch (_: Exception) {
+                      }
+                      activeSocket = null
+
+                      throw IOException(
+                          "安全與不安全 SPP 均失敗。"
+                              + "安全連線：${secureError?.message}；"
+                              + "備援連線：${e.message}",
+                          e
+                      )
+                  }
+              }
+
+          '''
+
+          marker = "    @SuppressLint(\\"MissingPermission\\")\\n    private fun connectWithTimeout("
+          if s.count(marker) != 1:
+              raise SystemExit("Patch stopped: connectWithTimeout insertion point not found")
+
+          s = s.replace(marker, helper + marker, 1)
+
+          if s == original:
+              raise SystemExit("No changes made.")
+
+          p.write_text(s, encoding="utf-8")
+          print("BluetoothConnectionManager patched.")
+          PY
+
+      - name: Verify patch
+        run: |
+          grep -n "createConnectedSocket" app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+          grep -n "SPP 原始版本封包" app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+          grep -n "V2 NACK" app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+
+      - name: Commit changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/java/tw/redmi/dynamicwatch/BluetoothConnectionManager.kt
+          git diff --cached --check
+          git commit -m "Fix SPP connection fallback and protocol diagnostics"
+          git push origin HEAD:v1.3-development
