@@ -719,4 +719,6 @@ class GifPreviewView(
 
         if (isPlaying) {
             postInvalidateOnAnimation()
-      
+      }
+    }
+}
