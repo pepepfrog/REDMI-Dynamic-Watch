@@ -2,16 +2,16 @@
 package tw.redmi.dynamicwatch
 
 /**
- * Read-only analyzer for Xiaomi watchface binary containers.
- *
- * This class only inspects the file structure. It does not modify the file
- * and does not claim that a recognized container is installable on a watch.
+ * Read-only Xiaomi watchface binary analyzer.
+ * Adds raw header, tail and ASCII diagnostics.
  */
 internal object WatchfaceFileAnalyzer {
 
     private const val MAX_FILE_SIZE = 64L * 1024L * 1024L
     private const val V2_HEADER_SIZE = 0x80
     private const val PREVIEW_HEADER_SIZE = 12
+    private const val RAW_HEADER_LENGTH = 128
+    private const val RAW_TAIL_LENGTH = 64
 
     data class Report(
         val recognized: Boolean,
@@ -24,7 +24,10 @@ internal object WatchfaceFileAnalyzer {
         val previewOffset: Long?,
         val previewDataSize: Long?,
         val compatibility: String,
-        val notes: List<String>
+        val notes: List<String>,
+        val headerHex: String,
+        val tailHex: String,
+        val headerAscii: String
     )
 
     private data class PreviewInfo(
@@ -38,35 +41,42 @@ internal object WatchfaceFileAnalyzer {
         val size = data.size.toLong()
 
         if (data.isEmpty()) {
-            return invalid(size, "檔案是空的。")
+            return invalid(data, "檔案是空的。")
         }
 
         if (size > MAX_FILE_SIZE) {
-            return invalid(size, "檔案超過 64 MB 分析上限。")
+            return invalid(data, "檔案超過 64 MB 分析上限。")
         }
 
         if (data.size < 8) {
-            return invalid(size, "檔案太小，沒有足夠的標頭資料。")
+            return invalid(data, "檔案太小，沒有足夠的標頭資料。")
         }
 
-        return when {
+        val base = when {
             isV2(data) -> analyzeV2(data)
             isV3(data) -> analyzeV3(data)
             else -> invalid(
-                size,
-                "未辨識的錶盤標頭。這可能不是支援的 Xiaomi 錶盤 BIN 格式。"
+                data,
+                "未辨識的錶盤標頭。可能不是已知的 Xiaomi BIN 格式。"
             )
         }
+
+        return base.copy(
+            headerHex = toHex(data, 0, minOf(data.size, RAW_HEADER_LENGTH)),
+            tailHex = toHex(
+                data,
+                maxOf(0, data.size - RAW_TAIL_LENGTH),
+                data.size
+            ),
+            headerAscii = toAscii(data, minOf(data.size, RAW_HEADER_LENGTH))
+        )
     }
 
     private fun analyzeV2(data: ByteArray): Report {
         val notes = mutableListOf<String>()
 
         if (data.size < V2_HEADER_SIZE) {
-            return invalid(
-                data.size.toLong(),
-                "偵測到 V2 標頭，但檔案長度不足。"
-            )
+            return invalid(data, "偵測到 V2 標頭，但檔案長度不足。")
         }
 
         val id = readCString(data, 0x28, 0x68)
@@ -87,11 +97,6 @@ internal object WatchfaceFileAnalyzer {
             notes += "沒有找到可驗證的 V2 預覽區塊。"
         }
 
-        val compatibility = evaluateCompatibility(
-            preview?.width,
-            preview?.height
-        )
-
         return Report(
             recognized = true,
             format = "Xiaomi Watchface V2",
@@ -102,8 +107,14 @@ internal object WatchfaceFileAnalyzer {
             previewHeight = preview?.height,
             previewOffset = preview?.offset ?: validOffset(previewOffset),
             previewDataSize = preview?.dataSize,
-            compatibility = compatibility,
-            notes = notes
+            compatibility = evaluateCompatibility(
+                preview?.width,
+                preview?.height
+            ),
+            notes = notes,
+            headerHex = "",
+            tailHex = "",
+            headerAscii = ""
         )
     }
 
@@ -111,10 +122,7 @@ internal object WatchfaceFileAnalyzer {
         val notes = mutableListOf<String>()
 
         if (data.size < 93) {
-            return invalid(
-                data.size.toLong(),
-                "偵測到 V3 標頭，但檔案長度不足。"
-            )
+            return invalid(data, "偵測到 V3 標頭，但檔案長度不足。")
         }
 
         val nameLength = data[20].toInt() and 0xFF
@@ -144,7 +152,7 @@ internal object WatchfaceFileAnalyzer {
             notes += "沒有找到可驗證的 V3 預覽區塊。"
         }
 
-        notes += "V3 容器已辨識；此版本的完整資源結構尚未驗證。"
+        notes += "V3 容器已辨識；完整資源結構尚未驗證。"
 
         return Report(
             recognized = true,
@@ -160,7 +168,10 @@ internal object WatchfaceFileAnalyzer {
                 preview?.width,
                 preview?.height
             ),
-            notes = notes
+            notes = notes,
+            headerHex = "",
+            tailHex = "",
+            headerAscii = ""
         )
     }
 
@@ -189,12 +200,7 @@ internal object WatchfaceFileAnalyzer {
             return null
         }
 
-        return PreviewInfo(
-            offset = offset,
-            width = width,
-            height = height,
-            dataSize = dataSize
-        )
+        return PreviewInfo(offset, width, height, dataSize)
     }
 
     private fun parseV3Preview(
@@ -206,8 +212,6 @@ internal object WatchfaceFileAnalyzer {
         val start = offset.toInt()
 
         if (start > data.size - 9) return null
-
-        // The currently documented V3 preview block starts with type 1.
         if ((data[start].toInt() and 0xFF) != 1) return null
 
         val width = readU16(data, start + 5)
@@ -215,12 +219,7 @@ internal object WatchfaceFileAnalyzer {
 
         if (!validDimensions(width, height)) return null
 
-        return PreviewInfo(
-            offset = offset,
-            width = width,
-            height = height,
-            dataSize = 0L
-        )
+        return PreviewInfo(offset, width, height, 0L)
     }
 
     private fun evaluateCompatibility(
@@ -228,26 +227,21 @@ internal object WatchfaceFileAnalyzer {
         height: Int?
     ): String {
         if (width == null || height == null) {
-            return "未知：沒有可用的預覽尺寸，無法檢查。"
+            return "未知：沒有可用的預覽尺寸。"
         }
-
-        val targetWidth = 410.0
-        val targetHeight = 502.0
 
         if (width == 410 && height == 502) {
-            return "尺寸吻合 410 × 502；錶盤資源相容性仍未經實機驗證。"
+            return "尺寸吻合 410 × 502；資源相容性仍未經實機驗證。"
         }
 
-        val sourceRatio = width.toDouble() / height.toDouble()
-        val targetRatio = targetWidth / targetHeight
+        val sourceRatio = width.toDouble() / height
+        val targetRatio = 410.0 / 502.0
         val difference = kotlin.math.abs(sourceRatio / targetRatio - 1.0)
 
-        return when {
-            difference <= 0.02 ->
-                "長寬比例接近 Lite 螢幕；尺寸不同，仍需確認資源格式。"
-
-            else ->
-                "長寬比例與 Lite 螢幕差異較大；可能需要重新裁切或轉換。"
+        return if (difference <= 0.02) {
+            "長寬比例接近 Lite 螢幕，但尺寸不同。"
+        } else {
+            "長寬比例與 Lite 螢幕差異較大。"
         }
     }
 
@@ -265,9 +259,7 @@ internal object WatchfaceFileAnalyzer {
 
         if (data.size < magic.size) return false
 
-        return magic.indices.all { index ->
-            data[index] == magic[index]
-        }
+        return magic.indices.all { data[it] == magic[it] }
     }
 
     private fun readCString(
@@ -294,20 +286,14 @@ internal object WatchfaceFileAnalyzer {
         ).trim()
     }
 
-    private fun readU16(
-        data: ByteArray,
-        offset: Int
-    ): Int {
+    private fun readU16(data: ByteArray, offset: Int): Int {
         if (offset < 0 || offset + 2 > data.size) return -1
 
         return (data[offset].toInt() and 0xFF) or
             ((data[offset + 1].toInt() and 0xFF) shl 8)
     }
 
-    private fun readU32(
-        data: ByteArray,
-        offset: Int
-    ): Long {
+    private fun readU32(data: ByteArray, offset: Int): Long {
         if (offset < 0 || offset + 4 > data.size) return -1L
 
         return (data[offset].toLong() and 0xFF) or
@@ -316,10 +302,7 @@ internal object WatchfaceFileAnalyzer {
             ((data[offset + 3].toLong() and 0xFF) shl 24)
     }
 
-    private fun validDimensions(
-        width: Int,
-        height: Int
-    ): Boolean {
+    private fun validDimensions(width: Int, height: Int): Boolean {
         return width in 1..2048 && height in 1..2048
     }
 
@@ -327,14 +310,33 @@ internal object WatchfaceFileAnalyzer {
         return if (offset > 0L) offset else null
     }
 
-    private fun invalid(
-        size: Long,
-        reason: String
-    ): Report {
+    private fun toHex(
+        data: ByteArray,
+        start: Int,
+        end: Int
+    ): String {
+        if (start >= end) return "(無資料)"
+
+        return (start until end).joinToString(" ") {
+            "%02X".format(data[it].toInt() and 0xFF)
+        }
+    }
+
+    private fun toAscii(data: ByteArray, length: Int): String {
+        return (0 until length).joinToString("") { index ->
+            val value = data[index].toInt() and 0xFF
+            if (value in 32..126) value.toChar().toString() else "."
+        }
+    }
+
+    private fun invalid(data: ByteArray, reason: String): Report {
+        val headerLength = minOf(data.size, RAW_HEADER_LENGTH)
+        val tailStart = maxOf(0, data.size - RAW_TAIL_LENGTH)
+
         return Report(
             recognized = false,
             format = "未知格式",
-            fileSize = size,
+            fileSize = data.size.toLong(),
             watchfaceId = null,
             name = null,
             previewWidth = null,
@@ -342,7 +344,10 @@ internal object WatchfaceFileAnalyzer {
             previewOffset = null,
             previewDataSize = null,
             compatibility = "無法判斷",
-            notes = listOf(reason)
+            notes = listOf(reason),
+            headerHex = toHex(data, 0, headerLength),
+            tailHex = toHex(data, tailStart, data.size),
+            headerAscii = toAscii(data, headerLength)
         )
     }
 }
