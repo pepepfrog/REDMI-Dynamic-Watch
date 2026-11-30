@@ -9,14 +9,20 @@ import android.bluetooth.BluetoothSocket
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import java.io.IOException
 import java.io.InputStream
+import java.net.SocketTimeoutException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 class BluetoothDiagnosticActivity : ComponentActivity() {
 
@@ -24,28 +30,21 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     private lateinit var testButton: Button
     private lateinit var deviceButton: Button
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private var pendingAction: (() -> Unit)? = null
 
     private val sppUuid = UUID.fromString(
         "00001101-0000-1000-8000-00805F9B34FB"
     )
 
+    private val connectTimeoutMs = 15000L
+    private val readTimeoutMs = 10000L
+
     private val versionRequest = byteArrayOf(
         0xBA.toByte(), 0xDC.toByte(), 0xFE.toByte(),
         0x00, 0xC0.toByte(), 0x03, 0x00,
         0x00, 0x00, 0x00, 0xEF.toByte()
-    )
-
-    private val sessionStartRequest = byteArrayOf(
-        0xA5.toByte(), 0xA5.toByte(),
-        0x02, 0x00,
-        0x16, 0x00,
-        0x1D, 0x4D,
-        0x01,
-        0x01, 0x03, 0x00, 0x01, 0x00, 0x00,
-        0x02, 0x02, 0x00, 0x00, 0xFC.toByte(),
-        0x03, 0x02, 0x00, 0x20, 0x00,
-        0x04, 0x02, 0x00, 0x10, 0x27
     )
 
     private val permissionLauncher =
@@ -174,8 +173,67 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
     }
 
+    private fun buildSessionStartRequest(): ByteArray {
+
+        // Xiaomi SPP V2 Session Config
+        // Opcode 1 = Start Session Request
+
+        val payload = byteArrayOf(
+            0x01,
+
+            // Version: 1.0.0
+            0x01, 0x03, 0x00,
+            0x01, 0x00, 0x00,
+
+            // Maximum packet size: 64512
+            0x02, 0x02, 0x00,
+            0x00, 0xFC.toByte(),
+
+            // Transmission window: 32
+            0x03, 0x02, 0x00,
+            0x20, 0x00,
+
+            // Send timeout: 10000 ms
+            0x04, 0x02, 0x00,
+            0x10, 0x27
+        )
+
+        return encodeV2Frame(
+            packetType = 2,
+            sequence = 0,
+            payload = payload
+        )
+    }
+
+    private fun encodeV2Frame(
+        packetType: Int,
+        sequence: Int,
+        payload: ByteArray
+    ): ByteArray {
+
+        val crc = crc16Arc(payload)
+
+        val frame = ByteArray(8 + payload.size)
+
+        frame[0] = 0xA5.toByte()
+        frame[1] = 0xA5.toByte()
+        frame[2] = packetType.toByte()
+        frame[3] = sequence.toByte()
+
+        frame[4] = (payload.size and 0xFF).toByte()
+        frame[5] = ((payload.size shr 8) and 0xFF).toByte()
+
+        frame[6] = (crc and 0xFF).toByte()
+        frame[7] = ((crc shr 8) and 0xFF).toByte()
+
+        payload.copyInto(frame, 8)
+
+        return frame
+    }
+
     @SuppressLint("MissingPermission")
     private fun runV2SessionTest() {
+
         val adapter = try {
             getBluetoothAdapter()
         } catch (e: Exception) {
@@ -205,12 +263,12 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         resultText.text =
             "SPP V2 初始化測試進行中……\n\n" +
-            "裝置：${device.name}\n" +
-            "藍牙類型：${deviceTypeName(device)}\n\n" +
+            "裝置：${device.name}\n\n" +
             "步驟 1：連接 SPP\n" +
             "步驟 2：查詢 SPP 版本\n" +
             "步驟 3：送出 V2 Session Start\n" +
-            "步驟 4：等待 Session Config 回覆"
+            "步驟 4：等待 Session Response\n\n" +
+            "連線與讀取均設有逾時保護。"
 
         Thread {
             var socket: BluetoothSocket? = null
@@ -220,7 +278,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     device.createRfcommSocketToServiceRecord(sppUuid)
 
                 socket = activeSocket
-                activeSocket.connect()
+
+                connectWithTimeout(activeSocket)
 
                 val input = activeSocket.inputStream
                 val output = activeSocket.outputStream
@@ -228,14 +287,15 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 output.write(versionRequest)
                 output.flush()
 
-                val versionFrame = readV1Frame(input)
-                val version = parseVersion(versionFrame)
+                val versionFrame = readV1Frame(
+                    input,
+                    activeSocket
+                )
 
-                if (version == null) {
-                    throw IllegalStateException(
+                val version = parseVersion(versionFrame)
+                    ?: throw IllegalStateException(
                         "無法解析 SPP 版本回覆：${toHex(versionFrame)}"
                     )
-                }
 
                 if (version < 2) {
                     throw IllegalStateException(
@@ -243,41 +303,49 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     )
                 }
 
-                output.write(sessionStartRequest)
+                val sessionRequest = buildSessionStartRequest()
+
+                output.write(sessionRequest)
                 output.flush()
 
-                val sessionFrame = readV2Frame(input)
+                val sessionFrame = readV2Frame(
+                    input,
+                    activeSocket
+                )
 
                 val frameValid = validateV2Frame(sessionFrame)
-                val packetType = sessionFrame[2].toInt() and 0x0F
-                val sequence = sessionFrame[3].toInt() and 0xFF
 
-                val payloadLength =
-                    (sessionFrame[4].toInt() and 0xFF) or
-                    ((sessionFrame[5].toInt() and 0xFF) shl 8)
+                val packetType =
+                    sessionFrame[2].toInt() and 0x0F
+
+                val sequence =
+                    sessionFrame[3].toInt() and 0xFF
 
                 val payload = sessionFrame.copyOfRange(
                     8,
-                    8 + payloadLength
+                    sessionFrame.size
                 )
 
-                val opcode = if (payload.isNotEmpty()) {
-                    payload[0].toInt() and 0xFF
-                } else {
-                    -1
-                }
+                val opcode = payload.firstOrNull()
+                    ?.toInt()
+                    ?.and(0xFF) ?: -1
 
                 val sessionStatus = when {
                     !frameValid ->
-                        "V2 回覆 CRC 或封包格式驗證失敗"
+                        "CRC 或封包格式驗證失敗"
+
                     packetType == 2 && opcode == 2 ->
-                        "收到 Session Start Response"
+                        "成功收到 Session Start Response"
+
                     packetType == 2 && opcode == 1 ->
                         "收到 Session Start Request"
+
                     packetType == 1 ->
-                        "收到 ACK 封包"
+                        "收到 ACK 封包，尚未確認 Session"
+
                     packetType == 3 ->
-                        "收到 Data 封包"
+                        "收到 Data 封包，尚未確認 Session"
+
                     else ->
                         "收到其他 V2 封包"
                 }
@@ -286,21 +354,24 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     "SPP V2 初始化測試完成\n\n" +
                     "裝置：${device.name}\n" +
                     "SPP 版本：V$version\n\n" +
-                    "V1 版本回覆：\n${toHex(versionFrame)}\n\n" +
-                    "V2 Session Start：\n" +
-                    "${toHex(sessionStartRequest)}\n\n" +
+                    "V1 版本回覆：\n" +
+                    "${toHex(versionFrame)}\n\n" +
+                    "V2 Session Start Request：\n" +
+                    "${toHex(sessionRequest)}\n\n" +
                     "V2 回覆結果：$sessionStatus\n" +
                     "CRC 驗證：${if (frameValid) "通過" else "失敗"}\n" +
                     "封包類型：$packetType\n" +
                     "序號：$sequence\n" +
                     "Payload Opcode：$opcode\n\n" +
-                    "V2 原始回覆：\n${toHex(sessionFrame)}"
+                    "V2 原始回覆：\n${toHex(sessionFrame)}\n\n" +
+                    "目前尚未執行認證或桌布上傳。"
 
                 runOnUiThread {
                     resultText.text = result
                 }
 
             } catch (e: Exception) {
+
                 val result =
                     "SPP V2 初始化測試失敗\n\n" +
                     "裝置：${device.name}\n" +
@@ -313,6 +384,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 }
 
             } finally {
+
                 try {
                     socket?.close()
                 } catch (_: Exception) {
@@ -326,34 +398,128 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }.start()
     }
 
-    private fun readExactly(
-        input: InputStream,
-        count: Int
-    ): ByteArray {
-        val result = ByteArray(count)
-        var offset = 0
+    @SuppressLint("MissingPermission")
+    private fun connectWithTimeout(socket: BluetoothSocket) {
 
-        while (offset < count) {
-            val read = input.read(
-                result,
-                offset,
-                count - offset
-            )
+        val timedOut = AtomicBoolean(false)
 
-            if (read < 0) {
-                throw IllegalStateException(
-                    "手錶提前關閉連線，資料只收到 $offset/$count bytes。"
+        val timeoutTask = Runnable {
+            timedOut.set(true)
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        mainHandler.postDelayed(
+            timeoutTask,
+            connectTimeoutMs
+        )
+
+        try {
+            socket.connect()
+
+            if (timedOut.get()) {
+                throw SocketTimeoutException(
+                    "SPP 連線超過 ${connectTimeoutMs / 1000} 秒。"
                 )
             }
 
-            offset += read
+        } catch (e: IOException) {
+            if (timedOut.get()) {
+                throw SocketTimeoutException(
+                    "SPP 連線逾時，已自動關閉連線。"
+                )
+            }
+            throw e
+
+        } finally {
+            mainHandler.removeCallbacks(timeoutTask)
+        }
+    }
+
+    private fun readExactly(
+        input: InputStream,
+        count: Int,
+        socket: BluetoothSocket
+    ): ByteArray {
+
+        if (count < 0 || count > 4096) {
+            throw IllegalArgumentException(
+                "要求讀取的資料長度不合理：$count"
+            )
+        }
+
+        val result = ByteArray(count)
+        var offset = 0
+
+        val timedOut = AtomicBoolean(false)
+
+        val timeoutTask = Runnable {
+            timedOut.set(true)
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        mainHandler.postDelayed(
+            timeoutTask,
+            readTimeoutMs
+        )
+
+        try {
+            while (offset < count) {
+
+                val read = try {
+                    input.read(
+                        result,
+                        offset,
+                        count - offset
+                    )
+                } catch (e: IOException) {
+                    if (timedOut.get()) {
+                        throw SocketTimeoutException(
+                            "讀取手錶資料超過 ${readTimeoutMs / 1000} 秒。"
+                        )
+                    }
+                    throw e
+                }
+
+                if (read < 0) {
+                    if (timedOut.get()) {
+                        throw SocketTimeoutException(
+                            "等待手錶回覆逾時。"
+                        )
+                    }
+
+                    throw IOException(
+                        "手錶提前關閉連線，資料只收到 $offset/$count bytes。"
+                    )
+                }
+
+                offset += read
+            }
+
+            if (timedOut.get()) {
+                throw SocketTimeoutException(
+                    "讀取手錶資料逾時。"
+                )
+            }
+
+        } finally {
+            mainHandler.removeCallbacks(timeoutTask)
         }
 
         return result
     }
 
-    private fun readV1Frame(input: InputStream): ByteArray {
-        val header = readExactly(input, 7)
+    private fun readV1Frame(
+        input: InputStream,
+        socket: BluetoothSocket
+    ): ByteArray {
+
+        val header = readExactly(input, 7, socket)
 
         if (
             header[0] != 0xBA.toByte() ||
@@ -369,38 +535,61 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             (header[5].toInt() and 0xFF) or
             ((header[6].toInt() and 0xFF) shl 8)
 
-        val totalSize = 8 + payloadSize
-
-        if (totalSize < 11 || totalSize > 4096) {
+        if (payloadSize < 3 || payloadSize > 4096) {
             throw IllegalStateException(
-                "V1 封包長度異常：$totalSize"
+                "V1 封包長度異常：$payloadSize"
             )
         }
 
+        val totalSize = 8 + payloadSize
+
         val remaining = readExactly(
             input,
-            totalSize - header.size
+            totalSize - header.size,
+            socket
         )
 
-        return header + remaining
+        val frame = header + remaining
+
+        if (frame.last() != 0xEF.toByte()) {
+            throw IllegalStateException(
+                "V1 封包結尾不正確：${toHex(frame)}"
+            )
+        }
+
+        return frame
     }
 
     private fun parseVersion(frame: ByteArray): Int? {
+
         if (frame.size < 11) return null
         if (frame.last() != 0xEF.toByte()) return null
+
         if ((frame[3].toInt() and 0xFF) != 0) return null
 
+        val flags = frame[4].toInt() and 0xFF
         val payloadSize =
             (frame[5].toInt() and 0xFF) or
             ((frame[6].toInt() and 0xFF) shl 8)
 
         if (payloadSize < 4) return null
+        if (frame.size != 8 + payloadSize) return null
+
+        val opcode = frame[7].toInt() and 0xFF
+        if (opcode != 1) return null
+
+        val needsResponse = (flags and 0x40) != 0
+        if (needsResponse) return null
 
         return frame[10].toInt() and 0xFF
     }
 
-    private fun readV2Frame(input: InputStream): ByteArray {
-        val header = readExactly(input, 8)
+    private fun readV2Frame(
+        input: InputStream,
+        socket: BluetoothSocket
+    ): ByteArray {
+
+        val header = readExactly(input, 8, socket)
 
         if (
             header[0] != 0xA5.toByte() ||
@@ -415,16 +604,23 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             (header[4].toInt() and 0xFF) or
             ((header[5].toInt() and 0xFF) shl 8)
 
-        if (payloadSize > 60000) {
+        if (payloadSize > 4096) {
             throw IllegalStateException(
                 "V2 封包長度異常：$payloadSize"
             )
         }
 
-        return header + readExactly(input, payloadSize)
+        val payload = readExactly(
+            input,
+            payloadSize,
+            socket
+        )
+
+        return header + payload
     }
 
     private fun validateV2Frame(frame: ByteArray): Boolean {
+
         if (frame.size < 8) return false
 
         if (
@@ -444,15 +640,20 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             (frame[6].toInt() and 0xFF) or
             ((frame[7].toInt() and 0xFF) shl 8)
 
-        val payload = frame.copyOfRange(8, frame.size)
+        val payload = frame.copyOfRange(
+            8,
+            frame.size
+        )
 
         return crc16Arc(payload) == givenCrc
     }
 
     private fun crc16Arc(data: ByteArray): Int {
+
         var crc = 0
 
         for (byte in data) {
+
             crc = crc xor (byte.toInt() and 0xFF)
 
             repeat(8) {
@@ -468,6 +669,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     }
 
     private fun toHex(bytes: ByteArray): String {
+
         if (bytes.isEmpty()) return "(沒有資料)"
 
         return bytes.joinToString(" ") {
