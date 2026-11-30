@@ -3,6 +3,7 @@ package tw.redmi.dynamicwatch
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipEntry
@@ -57,15 +58,6 @@ class WatchfaceProjectGenerator {
         val message: String
     )
 
-    /**
-     * 建立專案 ZIP。
-     *
-     * framesDirectory:
-     *   包含 PNG 影格的資料夾。
-     *
-     * outputFile:
-     *   輸出 ZIP 的完整路徑。
-     */
     fun generate(
         framesDirectory: File,
         outputFile: File,
@@ -169,9 +161,7 @@ class WatchfaceProjectGenerator {
                     )
 
                     zip.putNextEntry(
-                        ZipEntry(
-                            "frames/${frame.fileName}"
-                        )
+                        ZipEntry("frames/${frame.fileName}")
                     )
 
                     file.inputStream().use { input ->
@@ -278,10 +268,7 @@ class WatchfaceProjectGenerator {
             put("frameRate", config.frameRate)
             put("totalImageBytes", totalSize)
             put("generatedAt", System.currentTimeMillis())
-            put(
-                "compilerStatus",
-                "NOT_COMPILED"
-            )
+            put("compilerStatus", "NOT_COMPILED")
         }.toString(2)
     }
 
@@ -295,18 +282,19 @@ class WatchfaceProjectGenerator {
         zip.closeEntry()
     }
 
+    /**
+     * 讀取 PNG 標頭並取得圖片尺寸。
+     * 同時檢查 PNG signature 與 IHDR chunk。
+     */
     private fun readPngDimensions(
         file: File
     ): Pair<Int, Int>? {
 
         return try {
-            file.inputStream().use { input ->
+            DataInputStream(file.inputStream()).use { input ->
 
                 val header = ByteArray(24)
-
-                if (input.read(header) != header.size) {
-                    return null
-                }
+                input.readFully(header)
 
                 val signature = byteArrayOf(
                     0x89.toByte(),
@@ -326,6 +314,15 @@ class WatchfaceProjectGenerator {
                     return null
                 }
 
+                val chunkType = String(
+                    header.copyOfRange(12, 16),
+                    Charsets.US_ASCII
+                )
+
+                if (chunkType != "IHDR") {
+                    return null
+                }
+
                 val width = readBigEndianInt(
                     header,
                     16
@@ -342,26 +339,32 @@ class WatchfaceProjectGenerator {
                     Pair(width, height)
                 }
             }
+
         } catch (_: Exception) {
             null
         }
     }
 
+    /**
+     * 正確讀取 PNG 的 Big Endian 32-bit 數值。
+     */
     private fun readBigEndianInt(
         bytes: ByteArray,
         offset: Int
     ): Int {
+
         return (
-            (bytes[offset].toInt() and 0xFF shl 24) or
-            (bytes[offset + 1].toInt() and 0xFF shl 16) or
-            (bytes[offset + 2].toInt() and 0xFF shl 8) or
-            (bytes[offset + 3].toInt() and 0xFF)
-        )
+            ((bytes[offset].toInt() and 0xFF) shl 24) or
+                ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+                ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+                (bytes[offset + 3].toInt() and 0xFF)
+            )
     }
 
     private fun naturalSortKey(
         name: String
     ): String {
+
         return name.lowercase()
             .replace(Regex("\\d+")) { match ->
                 match.value.padStart(12, '0')
