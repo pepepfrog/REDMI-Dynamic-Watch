@@ -554,7 +554,10 @@ class BluetoothConnectionManager(
             val packet = transport.decodeFrame(rawFrame)
 
             when (packet.type) {
-                XiaomiV2Transport.PACKET_ACK -> {
+                XiaomiV2Transport.PACKET_NACK -> {
+                postStatus("收到 V2 NACK，Sequence=${packet.sequence}。")
+            }
+            XiaomiV2Transport.PACKET_ACK -> {
                     if (packet.payload.isNotEmpty()) {
                         throw IOException(
                             "收到異常 ACK：${toHex(rawFrame)}"
@@ -589,11 +592,14 @@ class BluetoothConnectionManager(
                     val message = transport.decodeDataMessage(packet)
 
                     postStatus(
-                        "收到 V2 Data：Channel=${message.channel}，" +
-                            "Opcode=${message.opcode}，" +
-                            "Encrypted=${message.encrypted}，" +
-                            "Bytes=${message.body.size}。"
-                    )
+                    "收到 V2 Data：Seq=${message.sequence}，" +
+                        "RawChannel=0x${message.rawChannel.toString(16).uppercase(Locale.ROOT)}，" +
+                        "Channel=${message.channel}，" +
+                        "Opcode=${message.opcode}，" +
+                        "Encrypted=${message.encrypted}，" +
+                        "WireBytes=${message.wireBodySize}，" +
+                        "DecodedBytes=${message.body.size}。"
+                )
 
                     postDataMessage(message)
                 }

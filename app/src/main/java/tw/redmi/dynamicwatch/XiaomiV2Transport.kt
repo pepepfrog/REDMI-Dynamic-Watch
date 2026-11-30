@@ -14,7 +14,8 @@ class XiaomiV2Transport internal constructor(
     initialSequence: Int = 0
 ) {
     companion object {
-        const val PACKET_ACK = 1
+        const val PACKET_NACK = 0
+    const val PACKET_ACK = 1
         const val PACKET_SESSION = 2
         const val PACKET_DATA = 3
 
@@ -36,11 +37,14 @@ class XiaomiV2Transport internal constructor(
     )
 
     data class DataMessage(
-        val channel: Int,
-        val opcode: Int,
-        val body: ByteArray,
-        val encrypted: Boolean
-    )
+    val sequence: Int,
+    val rawChannel: Int,
+    val channel: Int,
+    val opcode: Int,
+    val body: ByteArray,
+    val encrypted: Boolean,
+    val wireBodySize: Int
+)
 
     private var nextSequence = initialSequence.also {
         require(it in 0..255)
@@ -166,7 +170,7 @@ class XiaomiV2Transport internal constructor(
             throw IOException("V2 CRC16 校驗失敗。")
         }
 
-        if (type !in PACKET_ACK..PACKET_DATA) {
+        if (type !in PACKET_NACK..PACKET_DATA) {
             throw IOException("未知 V2 Packet Type：$type。")
         }
 
@@ -182,50 +186,46 @@ class XiaomiV2Transport internal constructor(
     }
 
     fun decodeDataMessage(packet: Packet): DataMessage {
-        if (packet.type != PACKET_DATA) {
-            throw IOException("目前封包不是 Data Packet。")
-        }
-
-        if (packet.payload.size < 2) {
-            throw IOException("V2 Data Payload 長度不足。")
-        }
-
-        val channel = packet.payload[0].toInt() and 0x0F
-        val opcode = packet.payload[1].toInt() and 0xFF
-
-        val body = packet.payload.copyOfRange(
-            2,
-            packet.payload.size
-        )
-
-        return when (opcode) {
-            OPCODE_PLAINTEXT -> {
-                DataMessage(
-                    channel = channel,
-                    opcode = opcode,
-                    body = body,
-                    encrypted = false
-                )
-            }
-
-            OPCODE_ENCRYPTED -> {
-                DataMessage(
-                    channel = channel,
-                    opcode = opcode,
-                    body = authenticator.decryptV2Message(body),
-                    encrypted = true
-                )
-            }
-
-            else -> {
-                throw IOException(
-                    "不支援的 V2 Data Opcode：$opcode。"
-                )
-            }
-        }
+    if (packet.type != PACKET_DATA) {
+        throw IOException("Packet is not V2 DATA")
     }
 
-    private fun sendTrackedDataPacket(
+    if (packet.payload.size < 2) {
+        throw IOException("V2 DATA payload is too short")
+    }
+
+    val rawChannel = packet.payload[0].toInt() and 0xFF
+    val channel = rawChannel and 0x0F
+    val opcode = packet.payload[1].toInt() and 0xFF
+    val encodedBody = packet.payload.copyOfRange(2, packet.payload.size)
+    val wireBodySize = encodedBody.size
+
+    return when (opcode) {
+        OPCODE_PLAINTEXT -> DataMessage(
+            sequence = packet.sequence,
+            rawChannel = rawChannel,
+            channel = channel,
+            opcode = opcode,
+            body = encodedBody,
+            encrypted = false,
+            wireBodySize = wireBodySize
+        )
+
+        OPCODE_ENCRYPTED -> DataMessage(
+            sequence = packet.sequence,
+            rawChannel = rawChannel,
+            channel = channel,
+            opcode = opcode,
+            body = authenticator.decryptV2Message(encodedBody),
+            encrypted = true,
+            wireBodySize = wireBodySize
+        )
+
+        else -> throw IOException("Unsupported V2 DATA opcode: $opcode")
+    }
+}
+
+private fun sendTrackedDataPacket(
         channel: Int,
         opcode: Int,
         body: ByteArray
