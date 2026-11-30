@@ -27,6 +27,10 @@
             android:exported="false" />
 
         <activity
+            android:name=".WatchfaceBinDiffActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".BluetoothDiagnosticActivity"
             android:exported="false" />
 
