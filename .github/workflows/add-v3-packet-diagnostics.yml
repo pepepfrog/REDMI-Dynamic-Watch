@@ -99,12 +99,13 @@ jobs:
               sys.exit(f"DataMessage class: expected 1 match, got {count}")
 
           # 3. Allow packet type 0 (NACK).
-          transport = replace_once(
-              transport,
-              "if (type !in PACKET_ACK..PACKET_DATA)",
-              "if (type !in PACKET_NACK..PACKET_DATA)",
-              "Packet type validation"
-          )
+          if "if (type !in PACKET_NACK..PACKET_DATA)" not in transport:
+              transport = replace_once(
+                  transport,
+                  "if (type !in PACKET_ACK..PACKET_DATA)",
+                  "if (type !in PACKET_NACK..PACKET_DATA)",
+                  "Packet type validation"
+              )
 
           # 4. Replace the complete data-message decoder.
           decoder_start = transport.find(
@@ -204,13 +205,6 @@ jobs:
               manager = manager[:read_loop_start] + read_loop_text
 
           # 6. Expand DATA diagnostic output.
-          old_log = """postStatus(
-                              "收到 V2 Data：Channel=${message.channel}，" +
-                                  "Opcode=${message.opcode}，" +
-                                  "Encrypted=${message.encrypted}，" +
-                                  "Bytes=${message.body.size}。"
-                          )"""
-
           new_log = """postStatus(
                               "收到 V2 Data：Seq=${message.sequence}，" +
                                   "RawChannel=0x${message.rawChannel.toString(16).uppercase(Locale.ROOT)}，" +
@@ -222,12 +216,28 @@ jobs:
                           )"""
 
           if new_log not in manager:
-              manager = replace_once(
-                  manager,
-                  old_log,
-                  new_log,
-                  "DATA diagnostic log"
+              pattern = (
+                  r'(?s)postStatus\(\s*'
+                  r'"收到 V2 Data：Channel=\$\{message\.channel\}，"\s*\+\s*'
+                  r'"Opcode=\$\{message\.opcode\}，"\s*\+\s*'
+                  r'"Encrypted=\$\{message\.encrypted\}，"\s*\+\s*'
+                  r'"Bytes=\$\{message\.body\.size\}。"\s*'
+                  r'\)'
               )
+
+              manager, count = re.subn(
+                  pattern,
+                  lambda _: new_log,
+                  manager,
+                  count=1
+              )
+
+              if count != 1:
+                  sys.exit(
+                      f"DATA diagnostic log: expected 1 match, got {count}"
+                  )
+          else:
+              print("DATA diagnostic log already updated")
 
           manager_path.write_text(manager, encoding="utf-8")
           print("Updated BluetoothConnectionManager.kt")
