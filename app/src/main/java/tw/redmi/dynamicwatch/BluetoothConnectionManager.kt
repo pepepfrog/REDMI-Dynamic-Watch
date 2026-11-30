@@ -39,6 +39,9 @@ class BluetoothConnectionManager(
     private var activeSocket: BluetoothSocket? = null
 
     @Volatile
+    private var activeTransport: XiaomiV2Transport? = null
+
+    @Volatile
     private var manuallyStopped = false
 
     @Volatile
@@ -86,6 +89,39 @@ class BluetoothConnectionManager(
                 "無法啟動藍牙連線工作：${e.message}"
             )
         }
+    }
+
+    /**
+     * Sends an authenticated and encrypted V2 command.
+     * The command must already be encoded as a Xiaomi Protobuf command.
+     */
+    fun sendEncryptedCommand(channel: Int, command: ByteArray): Int {
+        val transport = activeTransport
+            ?: throw IOException("尚未建立已認證的 V2 傳輸連線。")
+
+        val sequence = transport.sendEncryptedCommand(
+            channel,
+            command.copyOf()
+        )
+
+        postStatus("已送出加密命令，Sequence=$sequence。")
+        return sequence
+    }
+
+    /**
+     * Sends a plaintext V2 command on a protocol-defined plaintext channel.
+     */
+    fun sendPlaintextCommand(channel: Int, command: ByteArray): Int {
+        val transport = activeTransport
+            ?: throw IOException("尚未建立已認證的 V2 傳輸連線。")
+
+        val sequence = transport.sendPlaintextCommand(
+            channel,
+            command.copyOf()
+        )
+
+        postStatus("已送出明文命令，Sequence=$sequence。")
+        return sequence
     }
 
     fun disconnect() {
@@ -346,23 +382,33 @@ class BluetoothConnectionManager(
                 throw IOException("連線已取消。")
             }
 
+            // Authentication already used outgoing Data sequence 0 and 1.
+            // Continue with sequence 2 after authentication.
+            val transport = XiaomiV2Transport(
+                output = output,
+                authenticator = authenticator,
+                initialSequence = 2
+            )
+
+            activeTransport = transport
+
             postConnected(
                 version,
                 toHex(sessionResult)
             )
 
             postStatus(
-                "V2 Session 與身分認證完成，維持加密連線中。"
+                "V2 Session 與身分認證完成，已啟用加密資料傳輸層。"
             )
 
             readLoop(
                 input,
-                output,
                 socket,
-                authenticator
+                transport
             )
 
         } finally {
+            activeTransport = null
             authenticator.clear()
 
             try {
@@ -536,109 +582,56 @@ class BluetoothConnectionManager(
 
     private fun readLoop(
         input: InputStream,
-        output: OutputStream,
         socket: BluetoothSocket,
-        authenticator: XiaomiAuthProtocol
+        transport: XiaomiV2Transport
     ) {
-
         while (!manuallyStopped && !closed.get()) {
-
-            val frame = readV2Frame(
+            val rawFrame = readV2Frame(
                 input,
                 socket,
                 timeoutMs = 0L
             )
 
-            val type = frame[2].toInt() and 0x0F
-            val sequence = frame[3].toInt() and 0xFF
-            val payload = frame.copyOfRange(8, frame.size)
+            val packet = transport.decodeFrame(rawFrame)
 
-            when (type) {
-
-                1 -> {
-                    if (payload.isNotEmpty()) {
-                        throw IOException(
-                            "收到異常 ACK：${toHex(frame)}"
-                        )
+            when (packet.type) {
+                XiaomiV2Transport.PACKET_ACK -> {
+                    if (packet.payload.isNotEmpty()) {
+                        throw IOException("收到異常 ACK：${toHex(rawFrame)}")
                     }
 
-                    postStatus(
-                        "收到 V2 ACK，連線正常。"
-                    )
+                    postStatus("收到 V2 ACK，Sequence=${packet.sequence}。")
                 }
 
-                2 -> {
-                    val opcode = payload.firstOrNull()
+                XiaomiV2Transport.PACKET_SESSION -> {
+                    val opcode = packet.payload.firstOrNull()
                         ?.toInt()
                         ?.and(0xFF) ?: -1
 
                     when (opcode) {
-                        3 -> {
-                            throw IOException(
-                                "手錶要求停止 Session。"
-                            )
-                        }
-
-                        4 -> {
-                            postStatus(
-                                "收到 Session Stop Response。"
-                            )
-                        }
-
-                        else -> {
-                            postStatus(
-                                "收到 Session 封包，Opcode=$opcode。"
-                            )
-                        }
+                        3 -> throw IOException("手錶要求停止 Session。")
+                        4 -> postStatus("收到 Session Stop Response。")
+                        else -> postStatus("收到 Session 封包，Opcode=$opcode。")
                     }
                 }
 
-                3 -> {
-                    output.write(
-                        encodeV2Frame(
-                            packetType = 1,
-                            sequence = sequence,
-                            payload = byteArrayOf()
-                        )
+                XiaomiV2Transport.PACKET_DATA -> {
+                    // ACK every received Data packet before processing its body.
+                    transport.sendAck(packet.sequence)
+
+                    val message = transport.decodeDataMessage(packet)
+
+                    postStatus(
+                        "收到 V2 Data：Channel=${message.channel}，" +
+                            "Opcode=${message.opcode}，" +
+                            "Encrypted=${message.encrypted}，" +
+                            "Bytes=${message.body.size}。"
                     )
-                    output.flush()
-
-                    if (payload.size < 2) {
-                        throw IOException(
-                            "V2 Data 封包長度不足。"
-                        )
-                    }
-
-                    val rawChannel =
-                        payload[0].toInt() and 0x0F
-
-                    val opcode =
-                        payload[1].toInt() and 0xFF
-
-                    if (rawChannel == 1 && opcode == 2) {
-                        val encryptedBody = payload.copyOfRange(
-                            2,
-                            payload.size
-                        )
-
-                        authenticator.decryptV2Message(
-                            encryptedBody
-                        )
-
-                        postStatus(
-                            "收到已加密的 Protobuf 封包，解密驗證通過。"
-                        )
-
-                    } else {
-                        postStatus(
-                            "收到 V2 Data，Channel=$rawChannel，Opcode=$opcode。"
-                        )
-                    }
                 }
 
                 else -> {
                     throw IOException(
-                        "未知 V2 Packet Type：$type，${toHex(frame)}"
+                        "未知 V2 Packet Type：${packet.type}，${toHex(rawFrame)}"
                     )
                 }
             }
