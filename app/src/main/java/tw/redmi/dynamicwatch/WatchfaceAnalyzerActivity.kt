@@ -2,10 +2,13 @@
 package tw.redmi.dynamicwatch
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -20,17 +23,16 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
     private lateinit var statusText: TextView
     private lateinit var importButton: Button
     private lateinit var fileManagerButton: Button
+    private lateinit var previewContainer: LinearLayout
 
     private val maxFileSize = 64L * 1024L * 1024L
 
-    // Android 系統文件選擇器
     private val openBin =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) {
             uri: Uri? ->
             if (uri != null) analyzeFile(uri)
         }
 
-    // 第三方文件管理器選擇器
     private val openExternalFile =
         registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
@@ -97,6 +99,11 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             setPadding(0, dp(18), 0, dp(10))
         }
 
+        previewContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(12))
+        }
+
         resultText = TextView(this).apply {
             textSize = 14f
             setTextIsSelectable(true)
@@ -106,7 +113,8 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • V2 / V3 標頭辨識
                 • 錶盤 ID 與名稱
                 • 預覽尺寸與資源區塊位置
-                • 410 × 502 尺寸比例檢查
+                • 410 × 502 RGB565 原始影像候選辨識
+                • RGB565 Little / Big Endian 圖片預覽
                 • 原始檔案 HEX / ASCII 診斷
 
                 檔案選擇：
@@ -120,7 +128,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • ZIP 資源中間包
 
                 注意：
-                格式辨識成功不代表已確認能安裝至手錶。
+                RGB565 尺寸吻合不代表格式已完全證實。
                 本工具目前不會向手錶傳送資料。
             """.trimIndent()
         }
@@ -136,6 +144,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         root.addView(fileManagerButton)
         root.addView(assetButton)
         root.addView(statusText)
+        root.addView(previewContainer)
         root.addView(resultText)
         root.addView(backButton)
 
@@ -169,20 +178,53 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         setImportButtonsEnabled(false)
         statusText.text = "正在讀取錶盤檔案……"
         resultText.text = ""
+        previewContainer.removeAllViews()
 
         Thread {
             try {
                 val bytes = readLimited(uri)
                 val report = WatchfaceFileAnalyzer.analyze(bytes)
 
+                val littleBitmap =
+                    if (report.format == "疑似 RGB565 原始影像") {
+                        WatchfaceFileAnalyzer.decodeRaw565(
+                            bytes,
+                            littleEndian = true
+                        )
+                    } else {
+                        null
+                    }
+
+                val bigBitmap =
+                    if (report.format == "疑似 RGB565 原始影像") {
+                        WatchfaceFileAnalyzer.decodeRaw565(
+                            bytes,
+                            littleEndian = false
+                        )
+                    } else {
+                        null
+                    }
+
                 runOnUiThread {
                     statusText.text = if (report.recognized) {
-                        "檔案分析完成：已辨識容器格式"
+                        "檔案分析完成：${report.format}"
                     } else {
                         "檔案分析完成：無法辨識"
                     }
 
                     resultText.text = formatReport(report)
+
+                    if (littleBitmap != null && bigBitmap != null) {
+                        addPreview(
+                            "RGB565 Little Endian（低位元組在前）",
+                            littleBitmap
+                        )
+                        addPreview(
+                            "RGB565 Big Endian（高位元組在前）",
+                            bigBitmap
+                        )
+                    }
+
                     setImportButtonsEnabled(true)
                 }
             } catch (e: Exception) {
@@ -194,6 +236,30 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 }
             }
         }.start()
+    }
+
+    private fun addPreview(label: String, bitmap: Bitmap) {
+        val title = TextView(this).apply {
+            text = label
+            textSize = 16f
+            setPadding(0, dp(12), 0, dp(8))
+        }
+
+        val image = ImageView(this).apply {
+            setImageBitmap(bitmap)
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = label
+        }
+
+        previewContainer.addView(title)
+        previewContainer.addView(
+            image,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(430)
+            )
+        )
     }
 
     private fun readLimited(uri: Uri): ByteArray {
@@ -248,7 +314,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             appendLine("分析結果")
             appendLine("────────────────────")
             appendLine("容器格式：${report.format}")
-            appendLine("標頭辨識：${if (report.recognized) "成功" else "失敗"}")
+            appendLine("標頭辨識：${if (report.recognized) "成功／候選格式" else "失敗"}")
             appendLine("檔案大小：${formatBytes(report.fileSize)}")
             appendLine("錶盤名稱：${report.name ?: "未取得"}")
             appendLine("錶盤 ID：${report.watchfaceId ?: "未取得"}")
@@ -263,7 +329,6 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             appendLine()
 
             appendLine("檢查備註")
-
             if (report.notes.isEmpty()) {
                 appendLine("沒有額外備註。")
             } else {
