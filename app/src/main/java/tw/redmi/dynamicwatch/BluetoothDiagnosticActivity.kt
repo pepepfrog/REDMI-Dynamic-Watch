@@ -1,3 +1,4 @@
+
 package tw.redmi.dynamicwatch
 
 import android.Manifest
@@ -14,7 +15,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.UUID
 
@@ -332,6 +332,167 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             } finally {
                 try {
                     socket?.close()
+                } catch (_: Exception) {
+                }
+
+                runOnUiThread {
+                    deviceButton.isEnabled = true
+                    testButton.isEnabled = true
+                }
+            }
+        }.start()
+    }
+
+    private fun readExactly(
+        input: InputStream,
+        count: Int
+    ): ByteArray {
+        val result = ByteArray(count)
+        var offset = 0
+
+        while (offset < count) {
+            val read = input.read(
+                result,
+                offset,
+                count - offset
+            )
+
+            if (read < 0) {
+                throw IllegalStateException(
+                    "手錶提前關閉連線，資料只收到 $offset/$count bytes。"
+                )
+            }
+
+            offset += read
+        }
+
+        return result
+    }
+
+    private fun readV1Frame(input: InputStream): ByteArray {
+        val header = readExactly(input, 7)
+
+        if (
+            header[0] != 0xBA.toByte() ||
+            header[1] != 0xDC.toByte() ||
+            header[2] != 0xFE.toByte()
+        ) {
+            throw IllegalStateException(
+                "V1 封包開頭不正確：${toHex(header)}"
+            )
+        }
+
+        val payloadSize =
+            (header[5].toInt() and 0xFF) or
+            ((header[6].toInt() and 0xFF) shl 8)
+
+        val totalSize = 8 + payloadSize
+
+        if (totalSize < 11 || totalSize > 4096) {
+            throw IllegalStateException(
+                "V1 封包長度異常：$totalSize"
+            )
+        }
+
+        val remaining = readExactly(
+            input,
+            totalSize - header.size
+        )
+
+        return header + remaining
+    }
+
+    private fun parseVersion(frame: ByteArray): Int? {
+        if (frame.size < 11) return null
+        if (frame.last() != 0xEF.toByte()) return null
+        if ((frame[3].toInt() and 0xFF) != 0) return null
+
+        val payloadSize =
+            (frame[5].toInt() and 0xFF) or
+            ((frame[6].toInt() and 0xFF) shl 8)
+
+        if (payloadSize < 4) return null
+
+        return frame[10].toInt() and 0xFF
+    }
+
+    private fun readV2Frame(input: InputStream): ByteArray {
+        val header = readExactly(input, 8)
+
+        if (
+            header[0] != 0xA5.toByte() ||
+            header[1] != 0xA5.toByte()
+        ) {
+            throw IllegalStateException(
+                "V2 封包開頭不正確：${toHex(header)}"
+            )
+        }
+
+        val payloadSize =
+            (header[4].toInt() and 0xFF) or
+            ((header[5].toInt() and 0xFF) shl 8)
+
+        if (payloadSize > 60000) {
+            throw IllegalStateException(
+                "V2 封包長度異常：$payloadSize"
+            )
+        }
+
+        return header + readExactly(input, payloadSize)
+    }
+
+    private fun validateV2Frame(frame: ByteArray): Boolean {
+        if (frame.size < 8) return false
+
+        if (
+            frame[0] != 0xA5.toByte() ||
+            frame[1] != 0xA5.toByte()
+        ) {
+            return false
+        }
+
+        val payloadSize =
+            (frame[4].toInt() and 0xFF) or
+            ((frame[5].toInt() and 0xFF) shl 8)
+
+        if (frame.size != 8 + payloadSize) return false
+
+        val givenCrc =
+            (frame[6].toInt() and 0xFF) or
+            ((frame[7].toInt() and 0xFF) shl 8)
+
+        val payload = frame.copyOfRange(8, frame.size)
+
+        return crc16Arc(payload) == givenCrc
+    }
+
+    private fun crc16Arc(data: ByteArray): Int {
+        var crc = 0
+
+        for (byte in data) {
+            crc = crc xor (byte.toInt() and 0xFF)
+
+            repeat(8) {
+                crc = if ((crc and 1) != 0) {
+                    (crc ushr 1) xor 0xA001
+                } else {
+                    crc ushr 1
+                }
+            }
+        }
+
+        return crc and 0xFFFF
+    }
+
+    private fun toHex(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return "(沒有資料)"
+
+        return bytes.joinToString(" ") {
+            "%02X".format(it.toInt() and 0xFF)
+        }
+    }
+}
+               socket?.close()
                 } catch (_: Exception) {
                 }
 
