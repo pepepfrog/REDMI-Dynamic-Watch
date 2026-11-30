@@ -1,4 +1,3 @@
-
 package tw.redmi.dynamicwatch
 
 import android.Manifest
@@ -16,20 +15,20 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 
 class BluetoothDiagnosticActivity : ComponentActivity() {
 
     private lateinit var resultText: TextView
-    private lateinit var refreshButton: Button
-    private lateinit var idleButton: Button
-    private lateinit var probeButton: Button
+    private lateinit var testButton: Button
+    private lateinit var deviceButton: Button
 
     private var pendingAction: (() -> Unit)? = null
 
-    private val sppUuid =
-        UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+    private val sppUuid = UUID.fromString(
+        "00001101-0000-1000-8000-00805F9B34FB"
+    )
 
     // Xiaomi SPP V1 Version READ request
     private val versionRequest = byteArrayOf(
@@ -46,6 +45,19 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         0xEF.toByte()
     )
 
+    // Xiaomi SPP V2 Session Start Request
+    private val sessionStartRequest = byteArrayOf(
+        0xA5.toByte(), 0xA5.toByte(),
+        0x02, 0x00,
+        0x16, 0x00,
+        0x1D, 0x4D,
+        0x01,
+        0x01, 0x03, 0x00, 0x01, 0x00, 0x00,
+        0x02, 0x02, 0x00, 0x00, 0xFC.toByte(),
+        0x03, 0x02, 0x00, 0x20, 0x00,
+        0x04, 0x02, 0x00, 0x10, 0x27
+    )
+
     private val permissionLauncher =
         registerForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -53,9 +65,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             if (granted) {
                 pendingAction?.invoke()
             } else {
-                resultText.text = "未授予藍牙權限，無法執行測試。"
+                resultText.text = "未授予藍牙權限。"
             }
-
             pendingAction = null
         }
 
@@ -68,7 +79,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "藍牙診斷"
+            text = "REDMI Watch SPP 診斷"
             textSize = 22f
         }
 
@@ -78,7 +89,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             setPadding(0, 20, 0, 20)
         }
 
-        refreshButton = Button(this).apply {
+        deviceButton = Button(this).apply {
             text = "讀取已配對裝置"
             setOnClickListener {
                 checkPermissionAndRun {
@@ -87,29 +98,19 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             }
         }
 
-        idleButton = Button(this).apply {
-            text = "測試 SPP 閒置連線"
+        testButton = Button(this).apply {
+            text = "測試 SPP V2 初始化"
             setOnClickListener {
                 checkPermissionAndRun {
-                    runSocketTest(sendProbe = false)
-                }
-            }
-        }
-
-        probeButton = Button(this).apply {
-            text = "送出版本封包並收集回覆"
-            setOnClickListener {
-                checkPermissionAndRun {
-                    runSocketTest(sendProbe = true)
+                    runV2SessionTest()
                 }
             }
         }
 
         root.addView(title)
         root.addView(resultText)
-        root.addView(refreshButton)
-        root.addView(idleButton)
-        root.addView(probeButton)
+        root.addView(deviceButton)
+        root.addView(testButton)
 
         setContentView(
             ScrollView(this).apply {
@@ -141,9 +142,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     private fun findWatchDevice(): BluetoothDevice? {
         return getBluetoothAdapter()?.bondedDevices?.firstOrNull {
             val name = it.name ?: ""
-
-            name.contains("6 Lite", ignoreCase = true) ||
-            name.contains("M2565W1", ignoreCase = true)
+            name.contains("6 Lite", true) ||
+                name.contains("M2565W1", true)
         }
     }
 
@@ -162,12 +162,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         try {
             val adapter = getBluetoothAdapter()
 
-            if (adapter == null) {
-                resultText.text = "此手機沒有藍牙介面。"
-                return
-            }
-
-            if (!adapter.isEnabled) {
+            if (adapter == null || !adapter.isEnabled) {
                 resultText.text = "請先開啟手機藍牙。"
                 return
             }
@@ -176,24 +171,21 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 it.name ?: ""
             }
 
-            if (devices.isEmpty()) {
-                resultText.text = "目前沒有已配對裝置。"
-                return
+            resultText.text = if (devices.isEmpty()) {
+                "目前沒有已配對裝置。"
+            } else {
+                devices.joinToString("\n\n") {
+                    "名稱：${it.name ?: "未命名"}\n" +
+                        "藍牙類型：${deviceTypeName(it)}"
+                }
             }
-
-            resultText.text = devices.joinToString("\n\n") {
-                "名稱：${it.name ?: "未命名"}\n" +
-                "藍牙類型：${deviceTypeName(it)}"
-            }
-
         } catch (e: Exception) {
             resultText.text = "讀取失敗：${e.message}"
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun runSocketTest(sendProbe: Boolean) {
-
+    private fun runV2SessionTest() {
         val adapter = try {
             getBluetoothAdapter()
         } catch (e: Exception) {
@@ -202,7 +194,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
 
         if (adapter == null || !adapter.isEnabled) {
-            resultText.text = "請先確認手機藍牙已開啟。"
+            resultText.text = "請先開啟手機藍牙。"
             return
         }
 
@@ -214,31 +206,21 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
 
         if (device == null) {
-            resultText.text =
-                "找不到已配對的 REDMI Watch 6 Lite。\n" +
-                "請先確認裝置已配對。"
+            resultText.text = "找不到已配對的 REDMI Watch 6 Lite。"
             return
         }
 
-        refreshButton.isEnabled = false
-        idleButton.isEnabled = false
-        probeButton.isEnabled = false
-
-        val testName = if (sendProbe) {
-            "SPP 版本封包測試"
-        } else {
-            "SPP 閒置連線測試"
-        }
+        deviceButton.isEnabled = false
+        testButton.isEnabled = false
 
         resultText.text =
-            "$testName 進行中……\n\n" +
+            "SPP V2 初始化測試進行中……\n\n" +
             "裝置：${device.name}\n" +
-            "藍牙類型：${deviceTypeName(device)}\n" +
-            if (sendProbe) {
-                "即將送出 Xiaomi SPP V1 版本查詢封包。"
-            } else {
-                "不傳送任何資料，只觀察連線是否自行中斷。"
-            }
+            "藍牙類型：${deviceTypeName(device)}\n\n" +
+            "步驟 1：連接 SPP\n" +
+            "步驟 2：查詢 SPP 版本\n" +
+            "步驟 3：送出 V2 Session Start\n" +
+            "步驟 4：等待 Session Config 回覆"
 
         Thread {
             var socket: BluetoothSocket? = null
@@ -248,110 +230,268 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     device.createRfcommSocketToServiceRecord(sppUuid)
 
                 socket = activeSocket
-
                 activeSocket.connect()
+                activeSocket.soTimeout = 10000
 
-                var sent = false
+                val input = activeSocket.inputStream
+                val output = activeSocket.outputStream
 
-                if (sendProbe) {
-                    Thread.sleep(300)
+                // Step 1: Version request
+                output.write(versionRequest)
+                output.flush()
 
-                    activeSocket.outputStream.write(versionRequest)
-                    activeSocket.outputStream.flush()
+                val versionFrame = readV1Frame(input)
+                val version = parseVersion(versionFrame)
 
-                    sent = true
+                if (version == null) {
+                    throw IllegalStateException(
+                        "無法解析 SPP 版本回覆：${toHex(versionFrame)}"
+                    )
                 }
 
-                val received = ByteArrayOutputStream()
-                val finished = AtomicBoolean(false)
-                val timedOut = AtomicBoolean(false)
-
-                val timeoutMs = if (sendProbe) 6000L else 3000L
-
-                Thread {
-                    try {
-                        Thread.sleep(timeoutMs)
-
-                        if (!finished.get()) {
-                            timedOut.set(true)
-
-                            try {
-                                activeSocket.close()
-                            } catch (_: Exception) {
-                            }
-                        }
-                    } catch (_: InterruptedException) {
-                    }
-                }.apply {
-                    isDaemon = true
-                    start()
+                if (version < 2) {
+                    throw IllegalStateException(
+                        "手錶回報 SPP V$version，並非預期的 V2 封包模式。"
+                    )
                 }
 
-                var remoteClosed = false
-                var readError: String? = null
+                // Step 2: V2 Session Start
+                output.write(sessionStartRequest)
+                output.flush()
 
-                try {
-                    val input = activeSocket.inputStream
-                    val temp = ByteArray(256)
+                // Step 3: Receive V2 response
+                val sessionFrame = readV2Frame(input)
 
-                    while (true) {
-                        val count = input.read(temp)
+                val frameValid = validateV2Frame(sessionFrame)
+                val packetType = sessionFrame[2].toInt() and 0x0F
+                val sequence = sessionFrame[3].toInt() and 0xFF
+                val payloadLength =
+                    (sessionFrame[4].toInt() and 0xFF) or
+                    ((sessionFrame[5].toInt() and 0xFF) shl 8)
 
-                        if (count < 0) {
-                            remoteClosed = true
-                            break
-                        }
+                val payload = sessionFrame.copyOfRange(
+                    8,
+                    8 + payloadLength
+                )
 
-                        received.write(temp, 0, count)
-
-                        if (received.size() >= 4096) {
-                            break
-                        }
-                    }
-
-                } catch (e: Exception) {
-                    if (!timedOut.get()) {
-                        readError =
-                            "${e.javaClass.simpleName}: ${e.message}"
-                    }
+                val opcode = if (payload.isNotEmpty()) {
+                    payload[0].toInt() and 0xFF
+                } else {
+                    -1
                 }
 
-                finished.set(true)
+                val sessionStatus = when {
+                    !frameValid ->
+                        "V2 回覆 CRC 或封包格式驗證失敗"
 
-                val rawBytes = received.toByteArray()
-                val rawHex = toHex(rawBytes)
+                    packetType == 2 && opcode == 2 ->
+                        "收到 Session Start Response"
 
-                val parsedVersion = parseVersionResponse(rawBytes)
+                    packetType == 2 && opcode == 1 ->
+                        "收到 Session Start Request"
 
-                val outcome = when {
-                    parsedVersion != null ->
-                        "成功解析版本回覆：SPP V$parsedVersion"
+                    packetType == 1 ->
+                        "收到 ACK 封包"
 
-                    remoteClosed ->
-                        "收到 EOF：手錶端關閉了連線。"
-
-                    timedOut.get() ->
-                        "觀察時間結束：由 APK 主動關閉連線。"
-
-                    readError != null ->
-                        "讀取錯誤：$readError"
+                    packetType == 3 ->
+                        "收到 Data 封包"
 
                     else ->
-                        "測試結束，但沒有辨識到版本回覆。"
-                }
-
-                val sendStatus = when {
-                    sendProbe && sent -> "已送出版本查詢封包"
-                    sendProbe -> "版本查詢封包未確認送出"
-                    else -> "沒有送出任何封包"
+                        "收到其他 V2 封包"
                 }
 
                 val result =
-                    "$testName 完成\n\n" +
+                    "SPP V2 初始化測試完成\n\n" +
                     "裝置：${device.name}\n" +
-                    "藍牙類型：${deviceTypeName(device)}\n" +
-                    "$sendStatus\n\n" +
-                    "結果：$outcome\n\n" +
+                    "SPP 版本：V$version\n\n" +
+                    "V1 版本回覆：\n${toHex(versionFrame)}\n\n" +
+                    "V2 Session Start：\n" +
+                    "${toHex(sessionStartRequest)}\n\n" +
+                    "V2 回覆結果：$sessionStatus\n" +
+                    "CRC 驗證：${if (frameValid) "通過" else "失敗"}\n" +
+                    "封包類型：$packetType\n" +
+                    "序號：$sequence\n" +
+                    "Payload Opcode：$opcode\n\n" +
+                    "V2 原始回覆：\n${toHex(sessionFrame)}"
+
+                runOnUiThread {
+                    resultText.text = result
+                }
+
+            } catch (e: Exception) {
+                val result =
+                    "SPP V2 初始化測試失敗\n\n" +
+                    "裝置：${device.name}\n" +
+                    "錯誤類型：${e.javaClass.simpleName}\n" +
+                    "錯誤內容：${e.message ?: "沒有額外資訊"}\n\n" +
+                    "目前尚未執行認證或桌布上傳。"
+
+                runOnUiThread {
+                    resultText.text = result
+                }
+            } finally {
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                }
+
+                runOnUiThread {
+                    deviceButton.isEnabled = true
+                    testButton.isEnabled = true
+                }
+            }
+        }.start()
+    }
+
+    private fun readExactly(
+        input: InputStream,
+        count: Int
+    ): ByteArray {
+        val result = ByteArray(count)
+        var offset = 0
+
+        while (offset < count) {
+            val read = input.read(
+                result,
+                offset,
+                count - offset
+            )
+
+            if (read < 0) {
+                throw IllegalStateException(
+                    "手錶提前關閉連線，資料只收到 $offset/$count bytes。"
+                )
+            }
+
+            offset += read
+        }
+
+        return result
+    }
+
+    private fun readV1Frame(input: InputStream): ByteArray {
+        val header = readExactly(input, 7)
+
+        if (
+            header[0] != 0xBA.toByte() ||
+            header[1] != 0xDC.toByte() ||
+            header[2] != 0xFE.toByte()
+        ) {
+            throw IllegalStateException(
+                "V1 封包開頭不正確：${toHex(header)}"
+            )
+        }
+
+        val payloadSize =
+            (header[5].toInt() and 0xFF) or
+            ((header[6].toInt() and 0xFF) shl 8)
+
+        val totalSize = 8 + payloadSize
+
+        if (totalSize < 11 || totalSize > 4096) {
+            throw IllegalStateException(
+                "V1 封包長度異常：$totalSize"
+            )
+        }
+
+        val remaining = readExactly(
+            input,
+            totalSize - header.size
+        )
+
+        return header + remaining
+    }
+
+    private fun parseVersion(frame: ByteArray): Int? {
+        if (frame.size < 11) return null
+        if (frame.last() != 0xEF.toByte()) return null
+        if ((frame[3].toInt() and 0xFF) != 0) return null
+
+        val payloadSize =
+            (frame[5].toInt() and 0xFF) or
+            ((frame[6].toInt() and 0xFF) shl 8)
+
+        if (payloadSize < 4) return null
+
+        return frame[10].toInt() and 0xFF
+    }
+
+    private fun readV2Frame(input: InputStream): ByteArray {
+        val header = readExactly(input, 8)
+
+        if (
+            header[0] != 0xA5.toByte() ||
+            header[1] != 0xA5.toByte()
+        ) {
+            throw IllegalStateException(
+                "V2 封包開頭不正確：${toHex(header)}"
+            )
+        }
+
+        val payloadSize =
+            (header[4].toInt() and 0xFF) or
+            ((header[5].toInt() and 0xFF) shl 8)
+
+        if (payloadSize > 60000) {
+            throw IllegalStateException(
+                "V2 封包長度異常：$payloadSize"
+            )
+        }
+
+        return header + readExactly(input, payloadSize)
+    }
+
+    private fun validateV2Frame(frame: ByteArray): Boolean {
+        if (frame.size < 8) return false
+
+        if (
+            frame[0] != 0xA5.toByte() ||
+            frame[1] != 0xA5.toByte()
+        ) {
+            return false
+        }
+
+        val payloadSize =
+            (frame[4].toInt() and 0xFF) or
+            ((frame[5].toInt() and 0xFF) shl 8)
+
+        if (frame.size != 8 + payloadSize) return false
+
+        val givenCrc =
+            (frame[6].toInt() and 0xFF) or
+            ((frame[7].toInt() and 0xFF) shl 8)
+
+        val payload = frame.copyOfRange(8, frame.size)
+
+        return crc16Arc(payload) == givenCrc
+    }
+
+    private fun crc16Arc(data: ByteArray): Int {
+        var crc = 0
+
+        for (byte in data) {
+            crc = crc xor (byte.toInt() and 0xFF)
+
+            repeat(8) {
+                crc = if ((crc and 1) != 0) {
+                    (crc ushr 1) xor 0xA001
+                } else {
+                    crc ushr 1
+                }
+            }
+        }
+
+        return crc and 0xFFFF
+    }
+
+    private fun toHex(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return "(沒有資料)"
+
+        return bytes.joinToString(" ") {
+            "%02X".format(it.toInt() and 0xFF)
+        }
+    }
+}\n\n" +
                     "收到資料長度：${rawBytes.size} bytes\n" +
                     "原始回覆：\n" +
                     if (rawHex.isEmpty()) {
