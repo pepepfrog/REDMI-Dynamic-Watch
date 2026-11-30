@@ -12,6 +12,7 @@ import java.io.OutputStream
 import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class BluetoothConnectionManager(
@@ -60,8 +61,13 @@ class BluetoothConnectionManager(
         manuallyStopped = false
         connecting = true
 
-        executor.execute {
-            connectLoop(device)
+        try {
+            executor.execute {
+                connectLoop(device)
+            }
+        } catch (e: RejectedExecutionException) {
+            connecting = false
+            postError("無法啟動藍牙連線工作：${e.message}")
         }
     }
 
@@ -74,19 +80,26 @@ class BluetoothConnectionManager(
         }
 
         activeSocket = null
-        connecting = false
 
-        postStatus("已手動中斷藍牙連線。")
+        postStatus("正在停止藍牙連線……")
     }
 
     fun close() {
         closed.set(true)
-        disconnect()
+        manuallyStopped = true
+
+        try {
+            activeSocket?.close()
+        } catch (_: Exception) {
+        }
+
+        activeSocket = null
         executor.shutdownNow()
     }
 
     private fun connectLoop(device: BluetoothDevice) {
         var attempt = 0
+
         var finalError = "連線中斷。"
 
         while (
@@ -107,7 +120,9 @@ class BluetoothConnectionManager(
 
                 connectAndMaintain(device)
 
-                if (manuallyStopped || closed.get()) break
+                if (manuallyStopped || closed.get()) {
+                    break
+                }
 
                 finalError = "藍牙連線已中斷。"
 
@@ -118,7 +133,9 @@ class BluetoothConnectionManager(
 
             closeActiveSocket()
 
-            if (manuallyStopped || closed.get()) break
+            if (manuallyStopped || closed.get()) {
+                break
+            }
 
             if (attempt < maxReconnectAttempts) {
                 postStatus(
@@ -135,18 +152,30 @@ class BluetoothConnectionManager(
 
         connecting = false
 
-        if (!manuallyStopped && !closed.get()) {
-            postError("連線失敗：$finalError")
-            postDisconnected("已停止自動重連。")
+        if (closed.get()) {
+            return
+        }
+
+        if (manuallyStopped) {
+            postDisconnected("已手動中斷藍牙連線。")
+        } else {
+            postError(
+                "連線失敗：$finalError\n\n已停止自動重連。"
+            )
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun connectAndMaintain(device: BluetoothDevice) {
         val socket = device.createRfcommSocketToServiceRecord(sppUuid)
+
         activeSocket = socket
 
         try {
+            if (manuallyStopped || closed.get()) {
+                throw IOException("連線已取消。")
+            }
+
             connectWithTimeout(socket)
 
             if (manuallyStopped || closed.get()) {
@@ -162,6 +191,7 @@ class BluetoothConnectionManager(
             output.flush()
 
             val versionFrame = readV1Frame(input, socket)
+
             val version = parseVersion(versionFrame)
                 ?: throw IOException(
                     "無法解析 SPP 版本回覆：${toHex(versionFrame)}"
@@ -173,9 +203,12 @@ class BluetoothConnectionManager(
                 )
             }
 
-            postStatus("SPP V$version，正在初始化 V2 Session……")
+            postStatus(
+                "SPP V$version，正在初始化 V2 Session……"
+            )
 
             val sessionRequest = buildSessionStartRequest()
+
             output.write(sessionRequest)
             output.flush()
 
@@ -198,7 +231,11 @@ class BluetoothConnectionManager(
                 "V2 Session 已收到 Response，維持藍牙連線中。"
             )
 
-            readLoop(input, output, socket)
+            readLoop(
+                input,
+                output,
+                socket
+            )
 
         } finally {
             try {
@@ -236,7 +273,9 @@ class BluetoothConnectionManager(
                         )
                     }
 
-                    postStatus("收到 V2 ACK，連線正常。")
+                    postStatus(
+                        "收到 V2 ACK，連線正常。"
+                    )
                 }
 
                 2 -> {
@@ -294,6 +333,7 @@ class BluetoothConnectionManager(
         output: OutputStream,
         socket: BluetoothSocket
     ): ByteArray {
+
         val deadline =
             System.currentTimeMillis() + sessionTimeoutMs
 
@@ -302,6 +342,7 @@ class BluetoothConnectionManager(
             !manuallyStopped &&
             !closed.get()
         ) {
+
             val frame = readV2Frame(
                 input,
                 socket,
@@ -313,6 +354,7 @@ class BluetoothConnectionManager(
             val payload = frame.copyOfRange(8, frame.size)
 
             when (type) {
+
                 1 -> {
                     if (payload.isNotEmpty()) {
                         throw IOException(
@@ -327,6 +369,7 @@ class BluetoothConnectionManager(
                         ?.and(0xFF) ?: -1
 
                     when (opcode) {
+
                         2 -> {
                             if (!validateSessionResponse(payload)) {
                                 throw IOException(
@@ -385,15 +428,19 @@ class BluetoothConnectionManager(
         val payload = byteArrayOf(
             0x01,
 
+            // Version 1.0.0
             0x01, 0x03, 0x00,
             0x01, 0x00, 0x00,
 
+            // Maximum packet size: 64512
             0x02, 0x02, 0x00,
             0x00, 0xFC.toByte(),
 
+            // Transmission window: 32
             0x03, 0x02, 0x00,
             0x20, 0x00,
 
+            // Send timeout: 10000ms
             0x04, 0x02, 0x00,
             0x10, 0x27
         )
@@ -410,6 +457,7 @@ class BluetoothConnectionManager(
         sequence: Int,
         payload: ByteArray
     ): ByteArray {
+
         val crc = crc16Arc(payload)
         val frame = ByteArray(8 + payload.size)
 
@@ -417,8 +465,10 @@ class BluetoothConnectionManager(
         frame[1] = 0xA5.toByte()
         frame[2] = (packetType and 0x0F).toByte()
         frame[3] = sequence.toByte()
+
         frame[4] = (payload.size and 0xFF).toByte()
         frame[5] = ((payload.size shr 8) and 0xFF).toByte()
+
         frame[6] = (crc and 0xFF).toByte()
         frame[7] = ((crc shr 8) and 0xFF).toByte()
 
@@ -430,13 +480,20 @@ class BluetoothConnectionManager(
     private fun validateSessionResponse(
         payload: ByteArray
     ): Boolean {
+
         if (payload.isEmpty()) return false
-        if ((payload[0].toInt() and 0xFF) != 2) return false
+
+        if ((payload[0].toInt() and 0xFF) != 2) {
+            return false
+        }
 
         var offset = 1
 
         while (offset < payload.size) {
-            if (payload.size - offset < 3) return false
+
+            if (payload.size - offset < 3) {
+                return false
+            }
 
             offset++
 
@@ -446,7 +503,9 @@ class BluetoothConnectionManager(
 
             offset += 2
 
-            if (length > payload.size - offset) return false
+            if (length > payload.size - offset) {
+                return false
+            }
 
             offset += length
         }
@@ -456,31 +515,42 @@ class BluetoothConnectionManager(
 
     @SuppressLint("MissingPermission")
     private fun connectWithTimeout(socket: BluetoothSocket) {
+
         val timedOut = AtomicBoolean(false)
 
         val timeoutTask = Runnable {
             timedOut.set(true)
+
             try {
                 socket.close()
             } catch (_: Exception) {
             }
         }
 
-        handler.postDelayed(timeoutTask, connectTimeoutMs)
+        handler.postDelayed(
+            timeoutTask,
+            connectTimeoutMs
+        )
 
         try {
             socket.connect()
 
             if (timedOut.get()) {
-                throw SocketTimeoutException("SPP 連線逾時。")
+                throw SocketTimeoutException(
+                    "SPP 連線逾時。"
+                )
             }
+
         } catch (e: IOException) {
+
             if (timedOut.get()) {
                 throw SocketTimeoutException(
                     "SPP 連線超過 15 秒。"
                 )
             }
+
             throw e
+
         } finally {
             handler.removeCallbacks(timeoutTask)
         }
@@ -492,19 +562,24 @@ class BluetoothConnectionManager(
         socket: BluetoothSocket,
         timeoutMs: Long
     ): ByteArray {
+
         if (count < 0 || count > 4096) {
-            throw IOException("資料長度不合理：$count")
+            throw IOException(
+                "資料長度不合理：$count"
+            )
         }
 
         if (count == 0) return byteArrayOf()
 
         val result = ByteArray(count)
+
         var offset = 0
 
         val timedOut = AtomicBoolean(false)
 
         val timeoutTask = Runnable {
             timedOut.set(true)
+
             try {
                 socket.close()
             } catch (_: Exception) {
@@ -512,19 +587,30 @@ class BluetoothConnectionManager(
         }
 
         if (timeoutMs > 0) {
-            handler.postDelayed(timeoutTask, timeoutMs)
+            handler.postDelayed(
+                timeoutTask,
+                timeoutMs
+            )
         }
 
         try {
+
             while (offset < count) {
+
                 val read = try {
-                    input.read(result, offset, count - offset)
+                    input.read(
+                        result,
+                        offset,
+                        count - offset
+                    )
                 } catch (e: IOException) {
+
                     if (timedOut.get()) {
                         throw SocketTimeoutException(
                             "讀取手錶資料超過 ${timeoutMs / 1000} 秒。"
                         )
                     }
+
                     throw e
                 }
 
@@ -538,9 +624,13 @@ class BluetoothConnectionManager(
             }
 
             if (timedOut.get()) {
-                throw SocketTimeoutException("讀取資料逾時。")
+                throw SocketTimeoutException(
+                    "讀取資料逾時。"
+                )
             }
+
         } finally {
+
             if (timeoutMs > 0) {
                 handler.removeCallbacks(timeoutTask)
             }
@@ -553,8 +643,12 @@ class BluetoothConnectionManager(
         input: InputStream,
         socket: BluetoothSocket
     ): ByteArray {
+
         val header = readExactly(
-            input, 7, socket, readTimeoutMs
+            input,
+            7,
+            socket,
+            readTimeoutMs
         )
 
         if (
@@ -596,9 +690,16 @@ class BluetoothConnectionManager(
     }
 
     private fun parseVersion(frame: ByteArray): Int? {
+
         if (frame.size < 11) return null
-        if (frame.last() != 0xEF.toByte()) return null
-        if ((frame[3].toInt() and 0xFF) != 0) return null
+
+        if (frame.last() != 0xEF.toByte()) {
+            return null
+        }
+
+        if ((frame[3].toInt() and 0xFF) != 0) {
+            return null
+        }
 
         val flags = frame[4].toInt() and 0xFF
 
@@ -607,11 +708,18 @@ class BluetoothConnectionManager(
             ((frame[6].toInt() and 0xFF) shl 8)
 
         if (payloadSize < 4) return null
-        if (frame.size != 8 + payloadSize) return null
+
+        if (frame.size != 8 + payloadSize) {
+            return null
+        }
 
         val opcode = frame[7].toInt() and 0xFF
+
         if (opcode != 1) return null
-        if ((flags and 0x40) != 0) return null
+
+        if ((flags and 0x40) != 0) {
+            return null
+        }
 
         return frame[10].toInt() and 0xFF
     }
@@ -621,8 +729,12 @@ class BluetoothConnectionManager(
         socket: BluetoothSocket,
         timeoutMs: Long
     ): ByteArray {
+
         val header = readExactly(
-            input, 8, socket, timeoutMs
+            input,
+            8,
+            socket,
+            timeoutMs
         )
 
         if (
@@ -645,7 +757,10 @@ class BluetoothConnectionManager(
         }
 
         val payload = readExactly(
-            input, payloadSize, socket, timeoutMs
+            input,
+            payloadSize,
+            socket,
+            timeoutMs
         )
 
         val frame = header + payload
@@ -660,35 +775,46 @@ class BluetoothConnectionManager(
     }
 
     private fun validateV2Frame(frame: ByteArray): Boolean {
+
         if (frame.size < 8) return false
 
         if (
             frame[0] != 0xA5.toByte() ||
             frame[1] != 0xA5.toByte()
-        ) return false
+        ) {
+            return false
+        }
 
         val payloadSize =
             (frame[4].toInt() and 0xFF) or
             ((frame[5].toInt() and 0xFF) shl 8)
 
-        if (frame.size != 8 + payloadSize) return false
+        if (frame.size != 8 + payloadSize) {
+            return false
+        }
 
         val givenCrc =
             (frame[6].toInt() and 0xFF) or
             ((frame[7].toInt() and 0xFF) shl 8)
 
-        val payload = frame.copyOfRange(8, frame.size)
+        val payload = frame.copyOfRange(
+            8,
+            frame.size
+        )
 
         return crc16Arc(payload) == givenCrc
     }
 
     private fun crc16Arc(data: ByteArray): Int {
+
         var crc = 0
 
         for (byte in data) {
+
             crc = crc xor (byte.toInt() and 0xFF)
 
             repeat(8) {
+
                 crc = if ((crc and 1) != 0) {
                     (crc ushr 1) xor 0xA001
                 } else {
@@ -701,6 +827,7 @@ class BluetoothConnectionManager(
     }
 
     private fun closeActiveSocket() {
+
         try {
             activeSocket?.close()
         } catch (_: Exception) {
@@ -711,7 +838,9 @@ class BluetoothConnectionManager(
 
     private fun postStatus(message: String) {
         handler.post {
-            listener.onStatus(message)
+            if (!closed.get()) {
+                listener.onStatus(message)
+            }
         }
     }
 
@@ -720,24 +849,36 @@ class BluetoothConnectionManager(
         response: String
     ) {
         handler.post {
-            listener.onConnected(version, response)
+            if (!closed.get()) {
+                listener.onConnected(
+                    version,
+                    response
+                )
+            }
         }
     }
 
     private fun postDisconnected(message: String) {
         handler.post {
-            listener.onDisconnected(message)
+            if (!closed.get()) {
+                listener.onDisconnected(message)
+            }
         }
     }
 
     private fun postError(message: String) {
         handler.post {
-            listener.onError(message)
+            if (!closed.get()) {
+                listener.onError(message)
+            }
         }
     }
 
     private fun toHex(bytes: ByteArray): String {
-        if (bytes.isEmpty()) return "(沒有資料)"
+
+        if (bytes.isEmpty()) {
+            return "(沒有資料)"
+        }
 
         return bytes.joinToString(" ") {
             "%02X".format(it.toInt() and 0xFF)
