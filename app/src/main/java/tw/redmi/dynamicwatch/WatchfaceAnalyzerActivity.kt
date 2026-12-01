@@ -27,9 +27,11 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
     private lateinit var importButton: Button
     private lateinit var fileManagerButton: Button
     private lateinit var copyButton: Button
+    private lateinit var exportPngButton: Button
     private lateinit var previewContainer: LinearLayout
 
     private var lastFullReport: String = ""
+    private var littleEndianBitmap: Bitmap? = null
 
     private val maxFileSize = 64L * 1024L * 1024L
 
@@ -47,6 +49,13 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 val uri = result.data?.data
                 if (uri != null) analyzeFile(uri)
             }
+        }
+
+    private val createPng =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("image/png")
+        ) { uri ->
+            if (uri != null) savePng(uri)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -111,6 +120,18 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             }
         }
 
+        exportPngButton = Button(this).apply {
+            text = "匯出 Little Endian PNG"
+            isEnabled = false
+            setOnClickListener {
+                if (littleEndianBitmap != null) {
+                    createPng.launch(
+                        "REDMI_Watch_410x502_LittleEndian.png"
+                    )
+                }
+            }
+        }
+
         copyButton = Button(this).apply {
             text = "複製完整分析報告"
             isEnabled = false
@@ -141,6 +162,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • 預覽尺寸與資源區塊位置
                 • 410 × 502 RGB565 原始影像候選辨識
                 • RGB565 Little / Big Endian 圖片預覽
+                • Little Endian PNG 匯出
                 • 原始檔案 HEX / ASCII 診斷
 
                 BIN 深度結構掃描：
@@ -150,13 +172,6 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                 • 連續 00 / FF 區域
                 • RGB565 原始影像尺寸檢查
                 • 預覽區塊偏移候選分析
-
-                BIN 差異分析：
-                • 比較兩個 BIN 檔案
-                • 逐位元組 HEX 比較
-                • 找出不同資料區塊
-                • 統計差異 Bytes 和比例
-                • SHA-256 雜湊比對
 
                 GIF 資源準備：
                 • GIF 影格抽取
@@ -182,6 +197,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
         root.addView(fileManagerButton)
         root.addView(assetButton)
         root.addView(diffButton)
+        root.addView(exportPngButton)
         root.addView(copyButton)
         root.addView(statusText)
         root.addView(previewContainer)
@@ -217,6 +233,9 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
     private fun analyzeFile(uri: Uri) {
         setImportButtonsEnabled(false)
         copyButton.isEnabled = false
+        exportPngButton.isEnabled = false
+
+        littleEndianBitmap = null
 
         statusText.text = "正在讀取錶盤檔案……"
         resultText.text = ""
@@ -227,16 +246,18 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
             try {
                 val bytes = readLimited(uri)
 
-                // 原有錶盤格式分析
-                val report = WatchfaceFileAnalyzer.analyze(bytes)
+                val report =
+                    WatchfaceFileAnalyzer.analyze(bytes)
 
-                // 新增 BIN 深度結構掃描
                 val binaryReport =
                     WatchfaceBinaryToolkit.analyze(bytes)
 
-                // 原有 RGB565 預覽
+                val isRaw565 =
+                    report.format == "疑似 RGB565 原始影像"
+
+                // Little Endian 為目前已由使用者預覽確認的正確順序
                 val littleBitmap =
-                    if (report.format == "疑似 RGB565 原始影像") {
+                    if (isRaw565) {
                         WatchfaceFileAnalyzer.decodeRaw565(
                             bytes,
                             littleEndian = true
@@ -246,7 +267,7 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                     }
 
                 val bigBitmap =
-                    if (report.format == "疑似 RGB565 原始影像") {
+                    if (isRaw565) {
                         WatchfaceFileAnalyzer.decodeRaw565(
                             bytes,
                             littleEndian = false
@@ -260,12 +281,22 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                     appendLine()
                     appendLine()
                     appendLine(binaryReport)
+
+                    if (littleBitmap != null) {
+                        appendLine()
+                        appendLine("影像預覽確認")
+                        appendLine("Little Endian：使用者已確認色彩與圖案正常。")
+                        appendLine("Big Endian：保留作為對照。")
+                    }
                 }
 
                 runOnUiThread {
                     lastFullReport = fullReport
+                    littleEndianBitmap = littleBitmap
 
-                    statusText.text = if (report.recognized) {
+                    statusText.text = if (littleBitmap != null) {
+                        "分析完成：RGB565 Little Endian 預覽可用"
+                    } else if (report.recognized) {
                         "檔案分析完成：${report.format}"
                     } else {
                         "檔案分析完成：未辨識格式，已完成深度掃描"
@@ -273,17 +304,23 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
 
                     resultText.text = fullReport
 
-                    if (littleBitmap != null && bigBitmap != null) {
+                    // 正確順序放在第一張
+                    if (littleBitmap != null) {
                         addPreview(
-                            "RGB565 Little Endian（低位元組在前）",
+                            "RGB565 Little Endian（已確認正常）",
                             littleBitmap
                         )
+                    }
 
+                    if (bigBitmap != null) {
                         addPreview(
-                            "RGB565 Big Endian（高位元組在前）",
+                            "RGB565 Big Endian（對照）",
                             bigBitmap
                         )
                     }
+
+                    exportPngButton.isEnabled =
+                        littleBitmap != null
 
                     copyButton.isEnabled = true
                     setImportButtonsEnabled(true)
@@ -299,10 +336,54 @@ class WatchfaceAnalyzerActivity : ComponentActivity() {
                     lastFullReport = resultText.text.toString()
 
                     copyButton.isEnabled = true
+                    exportPngButton.isEnabled = false
                     setImportButtonsEnabled(true)
                 }
             }
         }.start()
+    }
+
+    private fun savePng(uri: Uri) {
+        val bitmap = littleEndianBitmap
+
+        if (bitmap == null) {
+            Toast.makeText(
+                this,
+                "目前沒有可匯出的 Little Endian 圖片",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        try {
+            val output = contentResolver.openOutputStream(uri)
+                ?: throw IOException("無法建立輸出檔案。")
+
+            output.use {
+                val success = bitmap.compress(
+                    Bitmap.CompressFormat.PNG,
+                    100,
+                    it
+                )
+
+                if (!success) {
+                    throw IOException("PNG 編碼失敗。")
+                }
+            }
+
+            Toast.makeText(
+                this,
+                "Little Endian PNG 匯出成功",
+                Toast.LENGTH_LONG
+            ).show()
+
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "PNG 匯出失敗：${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun copyFullReport() {
