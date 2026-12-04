@@ -69,6 +69,35 @@ internal object Rw6FaceEncoder {
         return buildLqsw(watchfaceId, name, resource)
     }
 
+    /**
+     * 自訂照片（相簿背景）用的 raw RGB565 LE 影格。
+     *
+     * 這是 Mi Fitness「自訂照片」錶盤實際上傳的格式：
+     * 410×502×2 = 411,640 bytes，沒有任何標頭或壓縮，低位元組在前。
+     * 每個像素兩個 byte：R 取高 5 bit、G 取高 6 bit、B 取高 5 bit，
+     * 組成 0bRRRRRGGGGGGBBBBB 後以 little-endian 寫出。
+     *
+     * @param argb 410×502 的 ARGB 像素（Android Bitmap.getPixels 的格式）
+     */
+    fun encodeAlbumRgb565(
+        argb: IntArray,
+        width: Int = SCREEN_WIDTH,
+        height: Int = SCREEN_HEIGHT
+    ): ByteArray {
+        require(argb.size == width * height) { "像素數量與尺寸不符" }
+        val out = ByteArray(width * height * 2)
+        for (i in argb.indices) {
+            val p = argb[i]
+            val r = (p ushr 19) and 0x1F   // 取紅色高 5 bit
+            val g = (p ushr 10) and 0x3F   // 取綠色高 6 bit
+            val b = (p ushr 3) and 0x1F    // 取藍色高 5 bit
+            val rgb565 = (r shl 11) or (g shl 5) or b
+            out[i * 2] = (rgb565 and 0xFF).toByte()
+            out[i * 2 + 1] = ((rgb565 ushr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+
     class EncodedImage(val width: Int, val height: Int, val data: ByteArray)
 
     // ---------------- 圖片 ----------------

@@ -38,7 +38,6 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     /** App 產生的測試錶盤檔，安裝時使用。 */
     @Volatile
     private var generatedFace: ByteArray? = null
-    private val generatedFaceId = 30001L
 
     private enum class InstallState { IDLE, WAIT_INSTALL_STATUS, WAIT_UPLOAD_ACK, UPLOADING, WAIT_FINISH }
 
@@ -287,20 +286,16 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         Thread {
             val result = try {
                 val pixels = loadScreenPixels(uri)
-                val face = Rw6FaceEncoder.buildStaticFace(
-                    watchfaceId = generatedFaceId,
-                    name = "RDW Test",
-                    argb = pixels
-                )
-                val file = java.io.File(getExternalFilesDir(null), "rdw_test_$generatedFaceId.face")
+                val face = Rw6FaceEncoder.encodeAlbumRgb565(argb = pixels)
+                val file = java.io.File(getExternalFilesDir(null), "rdw_album.bin")
                 file.writeBytes(face)
                 generatedFace = face
-                "錶盤檔產生完成\n\n" +
-                    "錶盤 ID：$generatedFaceId\n" +
+                "自訂照片影格產生完成\n\n" +
+                    "格式：raw RGB565 LE（${Rw6FaceEncoder.SCREEN_WIDTH}×${Rw6FaceEncoder.SCREEN_HEIGHT}）\n" +
                     "大小：${face.size} bytes\n" +
                     "已存到：${file.absolutePath}"
             } catch (e: Exception) {
-                "產生錶盤檔失敗：${e.message ?: e.javaClass.simpleName}"
+                "產生照片影格失敗：${e.message ?: e.javaClass.simpleName}"
             }
 
             runOnUiThread {
@@ -443,26 +438,31 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
     private fun confirmInstall() {
         val face = generatedFace ?: return
+        val id = XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID
 
         AlertDialog.Builder(this)
-            .setTitle("安裝測試錶盤到手錶？")
+            .setTitle("把自訂照片設成手錶錶盤？")
             .setMessage(
-                "這會把 App 產生的錶盤（ID $generatedFaceId，${face.size} bytes）寫入手錶。\n\n" +
-                    "這是第一次用自製格式安裝，可能失敗。失敗時可以在 Mi Fitness 換回原本的錶盤。"
+                "這會用「自訂照片」流程（免簽章）把這張圖寫入手錶的相簿背景（槽位 $id，${face.size} bytes）。\n\n" +
+                    "失敗時可以在 Mi Fitness 換回原本的錶盤。"
             )
             .setNegativeButton("取消", null)
-            .setPositiveButton("安裝") { _, _ -> startInstall(face) }
+            .setPositiveButton("設定") { _, _ -> startInstall(face) }
             .show()
     }
 
     private fun startInstall(face: ByteArray) {
         installButton.isEnabled = false
         installState = InstallState.WAIT_INSTALL_STATUS
-        appendDiagnostic("步驟 1/3：送出「準備安裝」，等待手錶回應……")
+        appendDiagnostic("步驟 1/3：送出自訂照片「準備上傳」（type 4/sub 11），等待手錶回應……")
 
         sendCommandInBackground(
-            XiaomiWatchfaceInstaller.buildInstallStart(generatedFaceId.toString(), face.size),
-            "準備安裝"
+            XiaomiCustomPhotoInstaller.buildPrepare(
+                XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID,
+                face,
+                "RDW Photo"
+            ),
+            "準備上傳"
         )
     }
 
@@ -494,27 +494,26 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
 
         when {
-            XiaomiWatchfaceInstaller.isInstallResponse(command) &&
+            XiaomiCustomPhotoInstaller.isPrepareResponse(command) &&
                 installState == InstallState.WAIT_INSTALL_STATUS -> {
-                val status = XiaomiWatchfaceInstaller.parseInstallStatus(command)
+                val status = XiaomiCustomPhotoInstaller.parsePrepareStatus(command)
                 when (status) {
                     0L -> {
-                        val face = generatedFace ?: return failInstall("錶盤檔不見了")
+                        val face = generatedFace ?: return failInstall("照片影格不見了")
                         installState = InstallState.WAIT_UPLOAD_ACK
-                        appendDiagnostic("手錶同意安裝（installStatus=0）。\n步驟 2/3：送出上傳請求……")
+                        appendDiagnostic("手錶同意上傳（status=0）。\n步驟 2/3：送出上傳請求（檔案類型 48）……")
                         sendCommandInBackground(
-                            XiaomiWatchfaceInstaller.buildUploadRequest(face),
+                            XiaomiCustomPhotoInstaller.buildUploadRequest(face),
                             "上傳請求"
                         )
                     }
-                    2L -> failInstall("手錶回報這個錶盤 ID 已經安裝過（installStatus=2）。")
-                    else -> failInstall("手錶拒絕安裝，installStatus=${status ?: "未提供"}。")
+                    else -> failInstall("手錶拒絕上傳，status=${status ?: "未提供"}。")
                 }
             }
 
-            XiaomiWatchfaceInstaller.isUploadResponse(command) &&
+            XiaomiCustomPhotoInstaller.isUploadResponse(command) &&
                 installState == InstallState.WAIT_UPLOAD_ACK -> {
-                val ack = XiaomiWatchfaceInstaller.parseUploadAck(command)
+                val ack = XiaomiCustomPhotoInstaller.parseUploadAck(command)
                     ?: return failInstall("上傳回應缺少 dataUploadAck。")
 
                 if (ack.unknown2 != 0L || ack.resumePosition != 0L) {
@@ -523,17 +522,18 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     )
                 }
 
-                val chunkSize = ack.chunkSize ?: XiaomiWatchfaceInstaller.DEFAULT_CHUNK_SIZE
+                val chunkSize = ack.chunkSize ?: XiaomiCustomPhotoInstaller.DEFAULT_CHUNK_SIZE
                 installState = InstallState.UPLOADING
                 uploadChunks(chunkSize)
             }
 
-            XiaomiWatchfaceInstaller.isInstallResponse(command) &&
+            XiaomiCustomPhotoInstaller.isFinishResponse(command) &&
                 installState == InstallState.WAIT_FINISH -> {
+                val savedName = XiaomiCustomPhotoInstaller.parseFinishName(command)
                 appendDiagnostic(
-                    "手錶回報安裝結果，installStatus=" +
-                        "${XiaomiWatchfaceInstaller.parseInstallStatus(command) ?: "未提供"}。\n" +
-                        "請看手錶畫面，並再按一次「讀取手錶錶盤列表」確認有沒有 ID $generatedFaceId。"
+                    "手錶回報已存成相簿背景" +
+                        (savedName?.let { "（$it）" } ?: "") + "。\n" +
+                        "請看手錶畫面，在手錶上把錶盤切到自訂照片／相簿錶盤確認。"
                 )
                 installState = InstallState.IDLE
                 installButton.isEnabled = disconnectButton.isEnabled
@@ -542,8 +542,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     }
 
     private fun uploadChunks(chunkSize: Int) {
-        val face = generatedFace ?: return failInstall("錶盤檔不見了")
-        val chunks = XiaomiWatchfaceInstaller.buildChunks(face, chunkSize)
+        val face = generatedFace ?: return failInstall("照片影格不見了")
+        val chunks = XiaomiCustomPhotoInstaller.buildChunks(face, chunkSize)
         appendDiagnostic("步驟 3/3：開始傳送，共 ${chunks.size} 塊（每塊 $chunkSize bytes）……")
 
         Thread {
@@ -551,7 +551,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 chunks.forEachIndexed { i, chunk ->
                     if (installState != InstallState.UPLOADING) return@Thread
                     val seq = connectionManager.sendPlaintextCommand(
-                        XiaomiWatchfaceInstaller.CHANNEL_FILE_DATA,
+                        XiaomiCustomPhotoInstaller.CHANNEL_FILE_DATA,
                         chunk
                     )
                     if (!connectionManager.awaitCommandAck(seq, 10000L)) {
@@ -769,12 +769,12 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
 
         pickImageButton = Button(this).apply {
-            text = "選擇圖片產生測試錶盤"
+            text = "選擇照片產生自訂錶盤影格"
             setOnClickListener { imagePicker.launch("image/*") }
         }
 
         installButton = Button(this).apply {
-            text = "安裝測試錶盤到手錶（會寫入手錶）"
+            text = "設成手錶自訂照片錶盤（會寫入手錶）"
             isEnabled = false
             setOnClickListener { confirmInstall() }
         }
