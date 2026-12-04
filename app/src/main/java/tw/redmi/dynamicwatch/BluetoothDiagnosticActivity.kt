@@ -3,6 +3,13 @@ package tw.redmi.dynamicwatch
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.net.Uri
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.pm.PackageManager
@@ -24,6 +31,34 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     private lateinit var connectButton: Button
     private lateinit var disconnectButton: Button
     private lateinit var deviceButton: Button
+    private lateinit var watchfaceListButton: Button
+    private lateinit var pickImageButton: Button
+    private lateinit var installButton: Button
+
+    /** App 產生的測試錶盤檔，安裝時使用。 */
+    @Volatile
+    private var generatedFace: ByteArray? = null
+
+    private enum class InstallState { IDLE, WAIT_INSTALL_STATUS, WAIT_UPLOAD_ACK, UPLOADING, WAIT_FINISH }
+
+    @Volatile
+    private var installState = InstallState.IDLE
+
+    private lateinit var snoopButton: Button
+
+    private val snoopPicker =
+        registerForActivityResult(
+            ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) decodeSnoopLog(uri)
+        }
+
+    private val imagePicker =
+        registerForActivityResult(
+            ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) generateFaceFromImage(uri)
+        }
     private lateinit var connectionManager: BluetoothConnectionManager
 
     private var pendingAction: (() -> Unit)? = null
@@ -65,6 +100,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     connectButton.isEnabled = false
                     disconnectButton.isEnabled = true
                     deviceButton.isEnabled = false
+                    watchfaceListButton.isEnabled = true
+                    installButton.isEnabled = generatedFace != null
                 }
 
                 override fun onDisconnected(message: String) {
@@ -75,6 +112,12 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
+                    watchfaceListButton.isEnabled = false
+                    installButton.isEnabled = false
+                    if (installState != InstallState.IDLE) {
+                        appendDiagnostic("連線中斷，錶盤安裝已中止。")
+                        installState = InstallState.IDLE
+                    }
                 }
 
                 override fun onError(message: String) {
@@ -85,6 +128,12 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
+                    watchfaceListButton.isEnabled = false
+                    installButton.isEnabled = false
+                    if (installState != InstallState.IDLE) {
+                        appendDiagnostic("連線中斷，錶盤安裝已中止。")
+                        installState = InstallState.IDLE
+                    }
                 }
 
                 override fun onDataMessage(
@@ -92,7 +141,16 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 ) {
                     if (isFinishing || isDestroyed) return
 
+                    handleInstallMessage(message)
+
+                    val watchfaceReport = buildWatchfaceListReport(message)
+
                     val report = buildString {
+                        if (watchfaceReport != null) {
+                            appendLine(watchfaceReport)
+                            appendLine()
+                        }
+
                         appendLine("========== Protobuf 資料解析 ==========")
                         appendLine("Sequence：${message.sequence}")
                         appendLine(
@@ -167,6 +225,390 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         )
 
         buildInterface()
+    }
+
+    /**
+     * 若收到的是錶盤列表回應（type 4 / subtype 0），整理成好讀的清單。
+     */
+    private fun buildWatchfaceListReport(
+        message: XiaomiV2Transport.DataMessage
+    ): String? {
+        val command = try {
+            XiaomiProtoParser.parseCommand(message.body)
+        } catch (e: Exception) {
+            return null
+        }
+
+        if (!XiaomiWatchfaceProtocol.isWatchfaceListResponse(command)) {
+            return null
+        }
+
+        val watchfaces = try {
+            XiaomiWatchfaceProtocol.parseWatchfaceList(message.body)
+        } catch (e: Exception) {
+            return "========== 手錶錶盤列表 ==========\n" +
+                "收到錶盤回應，但解析失敗：${e.message}"
+        }
+
+        return buildString {
+            appendLine("========== 手錶錶盤列表 ==========")
+            appendLine("Command Status：${command.status ?: "未提供"}")
+
+            if (watchfaces == null) {
+                append("回應中沒有錶盤列表欄位，請把下方 HEX 貼給開發者分析。")
+                return@buildString
+            }
+
+            appendLine("共 ${watchfaces.size} 個錶盤")
+
+            watchfaces.forEachIndexed { index, face ->
+                appendLine()
+                appendLine("#${index + 1}${if (face.active) "（目前使用中）" else ""}")
+                appendLine("ID：${face.id ?: "未提供"}")
+                appendLine("名稱：${face.name ?: "未提供"}")
+                appendLine("可刪除：${if (face.canDelete) "是" else "否"}")
+                if (face.otherFields.isNotEmpty()) {
+                    appendLine(
+                        "其他欄位：" + face.otherFields.entries
+                            .joinToString { "${it.key}=${it.value}" }
+                    )
+                }
+            }
+        }.trimEnd()
+    }
+
+    // ---------------- 產生與安裝測試錶盤 ----------------
+
+    private fun generateFaceFromImage(uri: Uri) {
+        pickImageButton.isEnabled = false
+        appendDiagnostic("正在把圖片轉成錶盤檔……")
+
+        Thread {
+            val result = try {
+                val pixels = loadScreenPixels(uri)
+                val face = Rw6FaceEncoder.encodeAlbumRgb565(argb = pixels)
+                val file = java.io.File(getExternalFilesDir(null), "rdw_album.bin")
+                file.writeBytes(face)
+                generatedFace = face
+                "自訂照片影格產生完成\n\n" +
+                    "格式：raw RGB565 LE（${Rw6FaceEncoder.SCREEN_WIDTH}×${Rw6FaceEncoder.SCREEN_HEIGHT}）\n" +
+                    "大小：${face.size} bytes\n" +
+                    "已存到：${file.absolutePath}"
+            } catch (e: Exception) {
+                "產生照片影格失敗：${e.message ?: e.javaClass.simpleName}"
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                appendDiagnostic(result)
+                pickImageButton.isEnabled = true
+                installButton.isEnabled = generatedFace != null && disconnectButton.isEnabled
+            }
+        }.start()
+    }
+
+    /** 讀取圖片，置中裁切並縮放成 410×502，回傳 ARGB 像素。 */
+    private fun loadScreenPixels(uri: Uri): IntArray {
+        val w = Rw6FaceEncoder.SCREEN_WIDTH
+        val h = Rw6FaceEncoder.SCREEN_HEIGHT
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri).use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IllegalArgumentException("無法讀取圖片尺寸")
+        }
+
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= w && bounds.outHeight / (sample * 2) >= h) {
+            sample *= 2
+        }
+
+        val source = contentResolver.openInputStream(uri).use {
+            BitmapFactory.decodeStream(
+                it, null,
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+            )
+        } ?: throw IllegalArgumentException("無法解碼圖片")
+
+        val scale = maxOf(w.toFloat() / source.width, h.toFloat() / source.height)
+        val cropW = (w / scale).toInt().coerceAtMost(source.width)
+        val cropH = (h / scale).toInt().coerceAtMost(source.height)
+        val left = (source.width - cropW) / 2
+        val top = (source.height - cropH) / 2
+
+        val target = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(target).apply {
+            drawColor(android.graphics.Color.BLACK)
+            drawBitmap(
+                source,
+                Rect(left, top, left + cropW, top + cropH),
+                Rect(0, 0, w, h),
+                Paint(Paint.FILTER_BITMAP_FLAG)
+            )
+        }
+        source.recycle()
+
+        val pixels = IntArray(w * h)
+        target.getPixels(pixels, 0, w, 0, 0, w, h)
+        target.recycle()
+
+        // 錶盤背景一律不透明。
+        for (i in pixels.indices) pixels[i] = pixels[i] or (0xFF shl 24)
+        return pixels
+    }
+
+    // ---------------- 解析藍牙 HCI 記錄 ----------------
+
+    private fun readAuthKeyOrNull(): ByteArray? {
+        val hex = authKeyInput.text.toString().trim()
+            .removePrefix("0x").removePrefix("0X").replace(" ", "")
+        if (!Regex("(?i)^[0-9a-f]{32}$").matches(hex)) return null
+        return ByteArray(16) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+    }
+
+    private fun startSnoopPick() {
+        if (readAuthKeyOrNull() == null) {
+            appendDiagnostic(
+                "請先在上方輸入 32 位 Auth Key，再按「解析藍牙記錄」。\n" +
+                    "金鑰只在手機上用來解密，不會存檔，也不會寫進報告。"
+            )
+            return
+        }
+        snoopPicker.launch("*/*")
+    }
+
+    private fun displayName(uri: Uri): String {
+        return try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+            } ?: uri.lastPathSegment ?: "log"
+        } catch (_: Exception) {
+            uri.lastPathSegment ?: "log"
+        }
+    }
+
+    private fun decodeSnoopLog(uri: Uri) {
+        val key = readAuthKeyOrNull() ?: return
+        authKeyInput.text.clear()
+        snoopButton.isEnabled = false
+        appendDiagnostic("正在解析藍牙記錄，檔案大的話需要一點時間……")
+
+        Thread {
+            val message = try {
+                val name = displayName(uri)
+                val result = contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "無法開啟檔案" }
+                    XiaomiSnoopDecoder.decode(input, name, key)
+                }
+                val dir = getExternalFilesDir(null)
+                val reportFile = java.io.File(dir, "snoop_report.txt")
+                reportFile.writeText(result.report)
+                val saved = result.uploadedFiles.mapIndexed { i, bytes ->
+                    java.io.File(dir, "snoop_upload_${i + 1}.bin").apply { writeBytes(bytes) }.name
+                }
+                buildString {
+                    appendLine("藍牙記錄解析完成")
+                    appendLine()
+                    appendLine(result.summary)
+                    appendLine()
+                    appendLine("完整報告：${reportFile.absolutePath}")
+                    if (saved.isNotEmpty()) appendLine("還原的檔案：${saved.joinToString()}")
+                    appendLine()
+                    appendLine("（請把 snoop_report.txt 和還原的檔案上傳給開發者）")
+                    appendLine()
+                    append(result.report.take(3000))
+                }
+            } catch (e: Exception) {
+                "解析藍牙記錄失敗：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                key.fill(0)
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                appendDiagnostic(message)
+                snoopButton.isEnabled = true
+            }
+        }.start()
+    }
+
+    private fun confirmInstall() {
+        val face = generatedFace ?: return
+        val id = XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID
+
+        AlertDialog.Builder(this)
+            .setTitle("把自訂照片設成手錶錶盤？")
+            .setMessage(
+                "這會用「自訂照片」流程（免簽章）把這張圖寫入手錶的相簿背景（槽位 $id，${face.size} bytes）。\n\n" +
+                    "失敗時可以在 Mi Fitness 換回原本的錶盤。"
+            )
+            .setNegativeButton("取消", null)
+            .setPositiveButton("設定") { _, _ -> startInstall(face) }
+            .show()
+    }
+
+    private fun startInstall(face: ByteArray) {
+        installButton.isEnabled = false
+        installState = InstallState.WAIT_INSTALL_STATUS
+        appendDiagnostic("步驟 1/3：送出自訂照片「準備上傳」（type 4/sub 11），等待手錶回應……")
+
+        sendCommandInBackground(
+            XiaomiCustomPhotoInstaller.buildPrepare(
+                XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID,
+                face,
+                "RDW Photo"
+            ),
+            "準備上傳"
+        )
+    }
+
+    private fun sendCommandInBackground(command: ByteArray, label: String) {
+        Thread {
+            val error = try {
+                val seq = connectionManager.sendEncryptedCommand(
+                    XiaomiWatchfaceProtocol.CHANNEL_PROTOBUF_COMMAND,
+                    command
+                )
+                if (connectionManager.awaitCommandAck(seq)) null else "手錶沒有回 ACK"
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+
+            if (error != null) {
+                runOnUiThread { failInstall("$label 失敗：$error") }
+            }
+        }.start()
+    }
+
+    private fun handleInstallMessage(message: XiaomiV2Transport.DataMessage) {
+        if (installState == InstallState.IDLE) return
+
+        val command = try {
+            XiaomiProtoParser.parseCommand(message.body)
+        } catch (e: Exception) {
+            return
+        }
+
+        when {
+            XiaomiCustomPhotoInstaller.isPrepareResponse(command) &&
+                installState == InstallState.WAIT_INSTALL_STATUS -> {
+                val status = XiaomiCustomPhotoInstaller.parsePrepareStatus(command)
+                when (status) {
+                    0L -> {
+                        val face = generatedFace ?: return failInstall("照片影格不見了")
+                        installState = InstallState.WAIT_UPLOAD_ACK
+                        appendDiagnostic("手錶同意上傳（status=0）。\n步驟 2/3：送出上傳請求（檔案類型 48）……")
+                        sendCommandInBackground(
+                            XiaomiCustomPhotoInstaller.buildUploadRequest(face),
+                            "上傳請求"
+                        )
+                    }
+                    else -> failInstall("手錶拒絕上傳，status=${status ?: "未提供"}。")
+                }
+            }
+
+            XiaomiCustomPhotoInstaller.isUploadResponse(command) &&
+                installState == InstallState.WAIT_UPLOAD_ACK -> {
+                val ack = XiaomiCustomPhotoInstaller.parseUploadAck(command)
+                    ?: return failInstall("上傳回應缺少 dataUploadAck。")
+
+                if (ack.unknown2 != 0L || ack.resumePosition != 0L) {
+                    return failInstall(
+                        "上傳回應異常：unknown2=${ack.unknown2}，resumePosition=${ack.resumePosition}"
+                    )
+                }
+
+                val chunkSize = ack.chunkSize ?: XiaomiCustomPhotoInstaller.DEFAULT_CHUNK_SIZE
+                installState = InstallState.UPLOADING
+                uploadChunks(chunkSize)
+            }
+
+            XiaomiCustomPhotoInstaller.isFinishResponse(command) &&
+                installState == InstallState.WAIT_FINISH -> {
+                val savedName = XiaomiCustomPhotoInstaller.parseFinishName(command)
+                appendDiagnostic(
+                    "手錶回報已存成相簿背景" +
+                        (savedName?.let { "（$it）" } ?: "") + "。\n" +
+                        "請看手錶畫面，在手錶上把錶盤切到自訂照片／相簿錶盤確認。"
+                )
+                installState = InstallState.IDLE
+                installButton.isEnabled = disconnectButton.isEnabled
+            }
+        }
+    }
+
+    private fun uploadChunks(chunkSize: Int) {
+        val face = generatedFace ?: return failInstall("照片影格不見了")
+        val chunks = XiaomiCustomPhotoInstaller.buildChunks(face, chunkSize)
+        appendDiagnostic("步驟 3/3：開始傳送，共 ${chunks.size} 塊（每塊 $chunkSize bytes）……")
+
+        Thread {
+            try {
+                chunks.forEachIndexed { i, chunk ->
+                    if (installState != InstallState.UPLOADING) return@Thread
+                    val seq = connectionManager.sendPlaintextCommand(
+                        XiaomiCustomPhotoInstaller.CHANNEL_FILE_DATA,
+                        chunk
+                    )
+                    if (!connectionManager.awaitCommandAck(seq, 10000L)) {
+                        throw java.io.IOException("第 ${i + 1} 塊沒有收到 ACK")
+                    }
+                    val done = i + 1
+                    if (done == chunks.size || done % 5 == 0) {
+                        runOnUiThread {
+                            appendDiagnostic("已傳送 $done/${chunks.size} 塊（${done * 100 / chunks.size}%）")
+                        }
+                    }
+                }
+                runOnUiThread {
+                    installState = InstallState.WAIT_FINISH
+                    appendDiagnostic("檔案已全部送出，等待手錶回報安裝結果……")
+                }
+            } catch (e: Exception) {
+                runOnUiThread { failInstall("傳送失敗：${e.message ?: e.javaClass.simpleName}") }
+            }
+        }.start()
+    }
+
+    private fun failInstall(reason: String) {
+        if (isFinishing || isDestroyed) return
+        installState = InstallState.IDLE
+        appendDiagnostic("錶盤安裝中止\n$reason")
+        installButton.isEnabled = generatedFace != null && disconnectButton.isEnabled
+    }
+
+    private fun requestWatchfaceList() {
+        watchfaceListButton.isEnabled = false
+        appendDiagnostic("正在讀取手錶錶盤列表（唯讀，不會修改手錶）……")
+
+        Thread {
+            val result = try {
+                val sequence = connectionManager.sendEncryptedCommand(
+                    XiaomiWatchfaceProtocol.CHANNEL_PROTOBUF_COMMAND,
+                    XiaomiWatchfaceProtocol.buildWatchfaceListRequest()
+                )
+
+                val acked = connectionManager.awaitCommandAck(sequence)
+
+                if (acked) {
+                    "手錶已確認收到錶盤列表請求（ACK），等待回應……"
+                } else {
+                    "手錶沒有在時間內回 ACK，若稍後仍沒有錶盤列表，代表此指令可能不適用。"
+                }
+            } catch (e: Exception) {
+                "送出錶盤列表請求失敗：${e.message}"
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                appendDiagnostic(result)
+                watchfaceListButton.isEnabled = disconnectButton.isEnabled
+            }
+        }.start()
     }
 
     private fun formatHex(data: ByteArray): String {
@@ -245,7 +687,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         val previous = resultText.text.toString()
             .lines()
-            .take(20)
+            .take(300)
             .joinToString("\n")
 
         resultText.text =
@@ -318,6 +760,30 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             }
         }
 
+        watchfaceListButton = Button(this).apply {
+            text = "讀取手錶錶盤列表（唯讀）"
+            isEnabled = false
+            setOnClickListener {
+                requestWatchfaceList()
+            }
+        }
+
+        pickImageButton = Button(this).apply {
+            text = "選擇照片產生自訂錶盤影格"
+            setOnClickListener { imagePicker.launch("image/*") }
+        }
+
+        installButton = Button(this).apply {
+            text = "設成手錶自訂照片錶盤（會寫入手錶）"
+            isEnabled = false
+            setOnClickListener { confirmInstall() }
+        }
+
+        snoopButton = Button(this).apply {
+            text = "解析藍牙記錄（需先輸入 Auth Key）"
+            setOnClickListener { startSnoopPick() }
+        }
+
         root.addView(title)
         root.addView(resultText)
         root.addView(authLabel)
@@ -325,6 +791,10 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         root.addView(authNote)
         root.addView(deviceButton)
         root.addView(connectButton)
+        root.addView(watchfaceListButton)
+        root.addView(pickImageButton)
+        root.addView(installButton)
+        root.addView(snoopButton)
         root.addView(disconnectButton)
 
         setContentView(
