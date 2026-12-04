@@ -3,6 +3,13 @@ package tw.redmi.dynamicwatch
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.net.Uri
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.pm.PackageManager
@@ -25,6 +32,25 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     private lateinit var disconnectButton: Button
     private lateinit var deviceButton: Button
     private lateinit var watchfaceListButton: Button
+    private lateinit var pickImageButton: Button
+    private lateinit var installButton: Button
+
+    /** App 產生的測試錶盤檔，安裝時使用。 */
+    @Volatile
+    private var generatedFace: ByteArray? = null
+    private val generatedFaceId = 30001L
+
+    private enum class InstallState { IDLE, WAIT_INSTALL_STATUS, WAIT_UPLOAD_ACK, UPLOADING, WAIT_FINISH }
+
+    @Volatile
+    private var installState = InstallState.IDLE
+
+    private val imagePicker =
+        registerForActivityResult(
+            ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) generateFaceFromImage(uri)
+        }
     private lateinit var connectionManager: BluetoothConnectionManager
 
     private var pendingAction: (() -> Unit)? = null
@@ -67,6 +93,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     disconnectButton.isEnabled = true
                     deviceButton.isEnabled = false
                     watchfaceListButton.isEnabled = true
+                    installButton.isEnabled = generatedFace != null
                 }
 
                 override fun onDisconnected(message: String) {
@@ -78,6 +105,11 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
                     watchfaceListButton.isEnabled = false
+                    installButton.isEnabled = false
+                    if (installState != InstallState.IDLE) {
+                        appendDiagnostic("連線中斷，錶盤安裝已中止。")
+                        installState = InstallState.IDLE
+                    }
                 }
 
                 override fun onError(message: String) {
@@ -89,12 +121,19 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
                     watchfaceListButton.isEnabled = false
+                    installButton.isEnabled = false
+                    if (installState != InstallState.IDLE) {
+                        appendDiagnostic("連線中斷，錶盤安裝已中止。")
+                        installState = InstallState.IDLE
+                    }
                 }
 
                 override fun onDataMessage(
                     message: XiaomiV2Transport.DataMessage
                 ) {
                     if (isFinishing || isDestroyed) return
+
+                    handleInstallMessage(message)
 
                     val watchfaceReport = buildWatchfaceListReport(message)
 
@@ -228,6 +267,233 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 }
             }
         }.trimEnd()
+    }
+
+    // ---------------- 產生與安裝測試錶盤 ----------------
+
+    private fun generateFaceFromImage(uri: Uri) {
+        pickImageButton.isEnabled = false
+        appendDiagnostic("正在把圖片轉成錶盤檔……")
+
+        Thread {
+            val result = try {
+                val pixels = loadScreenPixels(uri)
+                val face = Rw6FaceEncoder.buildStaticFace(
+                    watchfaceId = generatedFaceId,
+                    name = "RDW Test",
+                    argb = pixels
+                )
+                val file = java.io.File(getExternalFilesDir(null), "rdw_test_$generatedFaceId.face")
+                file.writeBytes(face)
+                generatedFace = face
+                "錶盤檔產生完成\n\n" +
+                    "錶盤 ID：$generatedFaceId\n" +
+                    "大小：${face.size} bytes\n" +
+                    "已存到：${file.absolutePath}"
+            } catch (e: Exception) {
+                "產生錶盤檔失敗：${e.message ?: e.javaClass.simpleName}"
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                appendDiagnostic(result)
+                pickImageButton.isEnabled = true
+                installButton.isEnabled = generatedFace != null && disconnectButton.isEnabled
+            }
+        }.start()
+    }
+
+    /** 讀取圖片，置中裁切並縮放成 410×502，回傳 ARGB 像素。 */
+    private fun loadScreenPixels(uri: Uri): IntArray {
+        val w = Rw6FaceEncoder.SCREEN_WIDTH
+        val h = Rw6FaceEncoder.SCREEN_HEIGHT
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri).use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IllegalArgumentException("無法讀取圖片尺寸")
+        }
+
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= w && bounds.outHeight / (sample * 2) >= h) {
+            sample *= 2
+        }
+
+        val source = contentResolver.openInputStream(uri).use {
+            BitmapFactory.decodeStream(
+                it, null,
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+            )
+        } ?: throw IllegalArgumentException("無法解碼圖片")
+
+        val scale = maxOf(w.toFloat() / source.width, h.toFloat() / source.height)
+        val cropW = (w / scale).toInt().coerceAtMost(source.width)
+        val cropH = (h / scale).toInt().coerceAtMost(source.height)
+        val left = (source.width - cropW) / 2
+        val top = (source.height - cropH) / 2
+
+        val target = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(target).apply {
+            drawColor(android.graphics.Color.BLACK)
+            drawBitmap(
+                source,
+                Rect(left, top, left + cropW, top + cropH),
+                Rect(0, 0, w, h),
+                Paint(Paint.FILTER_BITMAP_FLAG)
+            )
+        }
+        source.recycle()
+
+        val pixels = IntArray(w * h)
+        target.getPixels(pixels, 0, w, 0, 0, w, h)
+        target.recycle()
+
+        // 錶盤背景一律不透明。
+        for (i in pixels.indices) pixels[i] = pixels[i] or (0xFF shl 24)
+        return pixels
+    }
+
+    private fun confirmInstall() {
+        val face = generatedFace ?: return
+
+        AlertDialog.Builder(this)
+            .setTitle("安裝測試錶盤到手錶？")
+            .setMessage(
+                "這會把 App 產生的錶盤（ID $generatedFaceId，${face.size} bytes）寫入手錶。\n\n" +
+                    "這是第一次用自製格式安裝，可能失敗。失敗時可以在 Mi Fitness 換回原本的錶盤。"
+            )
+            .setNegativeButton("取消", null)
+            .setPositiveButton("安裝") { _, _ -> startInstall(face) }
+            .show()
+    }
+
+    private fun startInstall(face: ByteArray) {
+        installButton.isEnabled = false
+        installState = InstallState.WAIT_INSTALL_STATUS
+        appendDiagnostic("步驟 1/3：送出「準備安裝」，等待手錶回應……")
+
+        sendCommandInBackground(
+            XiaomiWatchfaceInstaller.buildInstallStart(generatedFaceId.toString(), face.size),
+            "準備安裝"
+        )
+    }
+
+    private fun sendCommandInBackground(command: ByteArray, label: String) {
+        Thread {
+            val error = try {
+                val seq = connectionManager.sendEncryptedCommand(
+                    XiaomiWatchfaceProtocol.CHANNEL_PROTOBUF_COMMAND,
+                    command
+                )
+                if (connectionManager.awaitCommandAck(seq)) null else "手錶沒有回 ACK"
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+
+            if (error != null) {
+                runOnUiThread { failInstall("$label 失敗：$error") }
+            }
+        }.start()
+    }
+
+    private fun handleInstallMessage(message: XiaomiV2Transport.DataMessage) {
+        if (installState == InstallState.IDLE) return
+
+        val command = try {
+            XiaomiProtoParser.parseCommand(message.body)
+        } catch (e: Exception) {
+            return
+        }
+
+        when {
+            XiaomiWatchfaceInstaller.isInstallResponse(command) &&
+                installState == InstallState.WAIT_INSTALL_STATUS -> {
+                val status = XiaomiWatchfaceInstaller.parseInstallStatus(command)
+                when (status) {
+                    0L -> {
+                        val face = generatedFace ?: return failInstall("錶盤檔不見了")
+                        installState = InstallState.WAIT_UPLOAD_ACK
+                        appendDiagnostic("手錶同意安裝（installStatus=0）。\n步驟 2/3：送出上傳請求……")
+                        sendCommandInBackground(
+                            XiaomiWatchfaceInstaller.buildUploadRequest(face),
+                            "上傳請求"
+                        )
+                    }
+                    2L -> failInstall("手錶回報這個錶盤 ID 已經安裝過（installStatus=2）。")
+                    else -> failInstall("手錶拒絕安裝，installStatus=${status ?: "未提供"}。")
+                }
+            }
+
+            XiaomiWatchfaceInstaller.isUploadResponse(command) &&
+                installState == InstallState.WAIT_UPLOAD_ACK -> {
+                val ack = XiaomiWatchfaceInstaller.parseUploadAck(command)
+                    ?: return failInstall("上傳回應缺少 dataUploadAck。")
+
+                if (ack.unknown2 != 0L || ack.resumePosition != 0L) {
+                    return failInstall(
+                        "上傳回應異常：unknown2=${ack.unknown2}，resumePosition=${ack.resumePosition}"
+                    )
+                }
+
+                val chunkSize = ack.chunkSize ?: XiaomiWatchfaceInstaller.DEFAULT_CHUNK_SIZE
+                installState = InstallState.UPLOADING
+                uploadChunks(chunkSize)
+            }
+
+            XiaomiWatchfaceInstaller.isInstallResponse(command) &&
+                installState == InstallState.WAIT_FINISH -> {
+                appendDiagnostic(
+                    "手錶回報安裝結果，installStatus=" +
+                        "${XiaomiWatchfaceInstaller.parseInstallStatus(command) ?: "未提供"}。\n" +
+                        "請看手錶畫面，並再按一次「讀取手錶錶盤列表」確認有沒有 ID $generatedFaceId。"
+                )
+                installState = InstallState.IDLE
+                installButton.isEnabled = disconnectButton.isEnabled
+            }
+        }
+    }
+
+    private fun uploadChunks(chunkSize: Int) {
+        val face = generatedFace ?: return failInstall("錶盤檔不見了")
+        val chunks = XiaomiWatchfaceInstaller.buildChunks(face, chunkSize)
+        appendDiagnostic("步驟 3/3：開始傳送，共 ${chunks.size} 塊（每塊 $chunkSize bytes）……")
+
+        Thread {
+            try {
+                chunks.forEachIndexed { i, chunk ->
+                    if (installState != InstallState.UPLOADING) return@Thread
+                    val seq = connectionManager.sendPlaintextCommand(
+                        XiaomiWatchfaceInstaller.CHANNEL_FILE_DATA,
+                        chunk
+                    )
+                    if (!connectionManager.awaitCommandAck(seq, 10000L)) {
+                        throw java.io.IOException("第 ${i + 1} 塊沒有收到 ACK")
+                    }
+                    val done = i + 1
+                    if (done == chunks.size || done % 5 == 0) {
+                        runOnUiThread {
+                            appendDiagnostic("已傳送 $done/${chunks.size} 塊（${done * 100 / chunks.size}%）")
+                        }
+                    }
+                }
+                runOnUiThread {
+                    installState = InstallState.WAIT_FINISH
+                    appendDiagnostic("檔案已全部送出，等待手錶回報安裝結果……")
+                }
+            } catch (e: Exception) {
+                runOnUiThread { failInstall("傳送失敗：${e.message ?: e.javaClass.simpleName}") }
+            }
+        }.start()
+    }
+
+    private fun failInstall(reason: String) {
+        if (isFinishing || isDestroyed) return
+        installState = InstallState.IDLE
+        appendDiagnostic("錶盤安裝中止\n$reason")
+        installButton.isEnabled = generatedFace != null && disconnectButton.isEnabled
     }
 
     private fun requestWatchfaceList() {
@@ -417,6 +683,17 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             }
         }
 
+        pickImageButton = Button(this).apply {
+            text = "選擇圖片產生測試錶盤"
+            setOnClickListener { imagePicker.launch("image/*") }
+        }
+
+        installButton = Button(this).apply {
+            text = "安裝測試錶盤到手錶（會寫入手錶）"
+            isEnabled = false
+            setOnClickListener { confirmInstall() }
+        }
+
         root.addView(title)
         root.addView(resultText)
         root.addView(authLabel)
@@ -425,6 +702,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         root.addView(deviceButton)
         root.addView(connectButton)
         root.addView(watchfaceListButton)
+        root.addView(pickImageButton)
+        root.addView(installButton)
         root.addView(disconnectButton)
 
         setContentView(
