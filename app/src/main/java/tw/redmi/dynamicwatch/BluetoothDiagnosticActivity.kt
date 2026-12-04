@@ -336,7 +336,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         val previous = resultText.text.toString()
             .lines()
-            .take(20)
+            .take(300)
             .joinToString("\n")
 
         resultText.text =
