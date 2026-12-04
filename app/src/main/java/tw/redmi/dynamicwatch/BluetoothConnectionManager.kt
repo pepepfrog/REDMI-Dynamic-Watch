@@ -59,6 +59,7 @@ class BluetoothConnectionManager(
     private val sessionTimeoutMs = 30000L
     private val authTimeoutMs = 15000L
     private val maxReconnectAttempts = 3
+    private val MAX_RESYNC_BYTES = 8192
 
     private val versionRequest = byteArrayOf(
         0xBA.toByte(), 0xDC.toByte(), 0xFE.toByte(),
@@ -246,7 +247,9 @@ class BluetoothConnectionManager(
         } else {
             postError(
                 "連線失敗：$finalError\n\n" +
-                    "已停止自動重連。"
+                    "已停止自動重連。\n\n" +
+                    "提示：手錶同時只接受一個 App 的 SPP 連線。" +
+                    "若 Mi Fitness 正在連線，請先到系統設定把 Mi Fitness 強制停止，再重新連線。"
             )
         }
     }
@@ -545,12 +548,37 @@ class BluetoothConnectionManager(
         transport: XiaomiV2Transport
     ) {
         while (!manuallyStopped && !closed.get()) {
-            val rawFrame = readV2Frame(
-                input,
-                socket,
-                timeoutMs = 0L
-            )
+            val rawFrame = try {
+                readV2Frame(
+                    input,
+                    socket,
+                    timeoutMs = 0L
+                )
+            } catch (e: CorruptFrameException) {
+                // 壞封包不中斷連線，略過後繼續讀取並重新對齊。
+                postStatus("略過異常封包：${e.message}")
+                continue
+            }
 
+            try {
+                handleLoopFrame(rawFrame, transport)
+            } catch (e: SessionStoppedException) {
+                throw e
+            } catch (e: Exception) {
+                if (!socket.isConnected) throw e
+                postStatus(
+                    "封包處理失敗，已略過並維持連線：" +
+                        "${e.message ?: e.javaClass.simpleName}"
+                )
+            }
+        }
+    }
+
+    private fun handleLoopFrame(
+        rawFrame: ByteArray,
+        transport: XiaomiV2Transport
+    ) {
+        run {
             val packet = transport.decodeFrame(rawFrame)
 
             when (packet.type) {
@@ -574,8 +602,8 @@ class BluetoothConnectionManager(
 
                 XiaomiV2Transport.PACKET_ACK -> {
                     if (packet.payload.isNotEmpty()) {
-                        throw IOException(
-                            "收到異常 ACK：${toHex(rawFrame)}"
+                        postStatus(
+                            "收到帶 Payload 的 ACK，仍視為確認：${toHex(rawFrame)}"
                         )
                     }
 
@@ -592,7 +620,7 @@ class BluetoothConnectionManager(
                         ?.and(0xFF) ?: -1
 
                     when (opcode) {
-                        3 -> throw IOException("手錶要求停止 Session。")
+                        3 -> throw SessionStoppedException("手錶要求停止 Session。")
                         4 -> postStatus("收到 Session Stop Response。")
                         else -> postStatus(
                             "收到 Session 封包，Opcode=$opcode。"
@@ -620,8 +648,8 @@ class BluetoothConnectionManager(
                 }
 
                 else -> {
-                    throw IOException(
-                        "未知 V2 Packet Type：${packet.type}，${toHex(rawFrame)}"
+                    postStatus(
+                        "略過未知 V2 Packet Type：${packet.type}，${toHex(rawFrame)}"
                     )
                 }
             }
@@ -1040,7 +1068,7 @@ class BluetoothConnectionManager(
         socket: BluetoothSocket,
         timeoutMs: Long
     ): ByteArray {
-        val header = readExactly(
+        var header = readExactly(
             input,
             8,
             socket,
@@ -1051,7 +1079,10 @@ class BluetoothConnectionManager(
             header[0] != 0xA5.toByte() ||
             header[1] != 0xA5.toByte()
         ) {
-            throw IOException("V2 封包開頭錯誤：${toHex(header)}")
+            if (timeoutMs > 0L) {
+                throw IOException("V2 封包開頭錯誤：${toHex(header)}")
+            }
+            header = resyncV2Header(input, socket, header)
         }
 
         val payloadSize =
@@ -1059,6 +1090,9 @@ class BluetoothConnectionManager(
                 ((header[5].toInt() and 0xFF) shl 8)
 
         if (payloadSize > 4096) {
+            if (timeoutMs == 0L) {
+                throw CorruptFrameException("V2 封包長度異常：$payloadSize")
+            }
             throw IOException("V2 封包長度異常：$payloadSize")
         }
 
@@ -1072,11 +1106,47 @@ class BluetoothConnectionManager(
         val frame = header + payload
 
         if (!validateV2Frame(frame)) {
+            if (timeoutMs == 0L) {
+                throw CorruptFrameException("V2 CRC 驗證失敗")
+            }
             throw IOException("V2 CRC 驗證失敗：${toHex(frame)}")
         }
 
         return frame
     }
+
+    /**
+     * 資料流錯位時，一次往後移 1 byte，直到找到 A5 A5 封包開頭。
+     */
+    private fun resyncV2Header(
+        input: InputStream,
+        socket: BluetoothSocket,
+        misaligned: ByteArray
+    ): ByteArray {
+        var window = misaligned
+        var skipped = 0
+
+        while (
+            window[0] != 0xA5.toByte() ||
+            window[1] != 0xA5.toByte()
+        ) {
+            if (skipped >= MAX_RESYNC_BYTES) {
+                throw IOException(
+                    "資料流錯位，略過 $skipped bytes 仍找不到 V2 封包開頭。"
+                )
+            }
+            window = window.copyOfRange(1, window.size) +
+                readExactly(input, 1, socket, 0L)
+            skipped++
+        }
+
+        postStatus("資料流錯位，已略過 $skipped bytes 重新對齊。")
+        return window
+    }
+
+    private class CorruptFrameException(message: String) : IOException(message)
+
+    private class SessionStoppedException(message: String) : IOException(message)
 
     private fun validateV2Frame(frame: ByteArray): Boolean {
         if (frame.size < 8) return false
