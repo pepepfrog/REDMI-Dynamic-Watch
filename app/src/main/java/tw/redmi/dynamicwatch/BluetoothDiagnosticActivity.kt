@@ -24,6 +24,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     private lateinit var connectButton: Button
     private lateinit var disconnectButton: Button
     private lateinit var deviceButton: Button
+    private lateinit var watchfaceListButton: Button
     private lateinit var connectionManager: BluetoothConnectionManager
 
     private var pendingAction: (() -> Unit)? = null
@@ -65,6 +66,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     connectButton.isEnabled = false
                     disconnectButton.isEnabled = true
                     deviceButton.isEnabled = false
+                    watchfaceListButton.isEnabled = true
                 }
 
                 override fun onDisconnected(message: String) {
@@ -75,6 +77,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
+                    watchfaceListButton.isEnabled = false
                 }
 
                 override fun onError(message: String) {
@@ -85,6 +88,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     connectButton.isEnabled = true
                     disconnectButton.isEnabled = false
                     deviceButton.isEnabled = true
+                    watchfaceListButton.isEnabled = false
                 }
 
                 override fun onDataMessage(
@@ -92,7 +96,14 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 ) {
                     if (isFinishing || isDestroyed) return
 
+                    val watchfaceReport = buildWatchfaceListReport(message)
+
                     val report = buildString {
+                        if (watchfaceReport != null) {
+                            appendLine(watchfaceReport)
+                            appendLine()
+                        }
+
                         appendLine("========== Protobuf 資料解析 ==========")
                         appendLine("Sequence：${message.sequence}")
                         appendLine(
@@ -167,6 +178,86 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         )
 
         buildInterface()
+    }
+
+    /**
+     * 若收到的是錶盤列表回應（type 4 / subtype 0），整理成好讀的清單。
+     */
+    private fun buildWatchfaceListReport(
+        message: XiaomiV2Transport.DataMessage
+    ): String? {
+        val command = try {
+            XiaomiProtoParser.parseCommand(message.body)
+        } catch (e: Exception) {
+            return null
+        }
+
+        if (!XiaomiWatchfaceProtocol.isWatchfaceListResponse(command)) {
+            return null
+        }
+
+        val watchfaces = try {
+            XiaomiWatchfaceProtocol.parseWatchfaceList(message.body)
+        } catch (e: Exception) {
+            return "========== 手錶錶盤列表 ==========\n" +
+                "收到錶盤回應，但解析失敗：${e.message}"
+        }
+
+        return buildString {
+            appendLine("========== 手錶錶盤列表 ==========")
+            appendLine("Command Status：${command.status ?: "未提供"}")
+
+            if (watchfaces == null) {
+                append("回應中沒有錶盤列表欄位，請把下方 HEX 貼給開發者分析。")
+                return@buildString
+            }
+
+            appendLine("共 ${watchfaces.size} 個錶盤")
+
+            watchfaces.forEachIndexed { index, face ->
+                appendLine()
+                appendLine("#${index + 1}${if (face.active) "（目前使用中）" else ""}")
+                appendLine("ID：${face.id ?: "未提供"}")
+                appendLine("名稱：${face.name ?: "未提供"}")
+                appendLine("可刪除：${if (face.canDelete) "是" else "否"}")
+                if (face.otherFields.isNotEmpty()) {
+                    appendLine(
+                        "其他欄位：" + face.otherFields.entries
+                            .joinToString { "${it.key}=${it.value}" }
+                    )
+                }
+            }
+        }.trimEnd()
+    }
+
+    private fun requestWatchfaceList() {
+        watchfaceListButton.isEnabled = false
+        appendDiagnostic("正在讀取手錶錶盤列表（唯讀，不會修改手錶）……")
+
+        Thread {
+            val result = try {
+                val sequence = connectionManager.sendEncryptedCommand(
+                    XiaomiWatchfaceProtocol.CHANNEL_PROTOBUF_COMMAND,
+                    XiaomiWatchfaceProtocol.buildWatchfaceListRequest()
+                )
+
+                val acked = connectionManager.awaitCommandAck(sequence)
+
+                if (acked) {
+                    "手錶已確認收到錶盤列表請求（ACK），等待回應……"
+                } else {
+                    "手錶沒有在時間內回 ACK，若稍後仍沒有錶盤列表，代表此指令可能不適用。"
+                }
+            } catch (e: Exception) {
+                "送出錶盤列表請求失敗：${e.message}"
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                appendDiagnostic(result)
+                watchfaceListButton.isEnabled = disconnectButton.isEnabled
+            }
+        }.start()
     }
 
     private fun formatHex(data: ByteArray): String {
@@ -318,6 +409,14 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             }
         }
 
+        watchfaceListButton = Button(this).apply {
+            text = "讀取手錶錶盤列表（唯讀）"
+            isEnabled = false
+            setOnClickListener {
+                requestWatchfaceList()
+            }
+        }
+
         root.addView(title)
         root.addView(resultText)
         root.addView(authLabel)
@@ -325,6 +424,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         root.addView(authNote)
         root.addView(deviceButton)
         root.addView(connectButton)
+        root.addView(watchfaceListButton)
         root.addView(disconnectButton)
 
         setContentView(
