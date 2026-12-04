@@ -45,6 +45,15 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     @Volatile
     private var installState = InstallState.IDLE
 
+    private lateinit var snoopButton: Button
+
+    private val snoopPicker =
+        registerForActivityResult(
+            ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) decodeSnoopLog(uri)
+        }
+
     private val imagePicker =
         registerForActivityResult(
             ActivityResultContracts.GetContent()
@@ -354,6 +363,82 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         // 錶盤背景一律不透明。
         for (i in pixels.indices) pixels[i] = pixels[i] or (0xFF shl 24)
         return pixels
+    }
+
+    // ---------------- 解析藍牙 HCI 記錄 ----------------
+
+    private fun readAuthKeyOrNull(): ByteArray? {
+        val hex = authKeyInput.text.toString().trim()
+            .removePrefix("0x").removePrefix("0X").replace(" ", "")
+        if (!Regex("(?i)^[0-9a-f]{32}$").matches(hex)) return null
+        return ByteArray(16) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+    }
+
+    private fun startSnoopPick() {
+        if (readAuthKeyOrNull() == null) {
+            appendDiagnostic(
+                "請先在上方輸入 32 位 Auth Key，再按「解析藍牙記錄」。\n" +
+                    "金鑰只在手機上用來解密，不會存檔，也不會寫進報告。"
+            )
+            return
+        }
+        snoopPicker.launch("*/*")
+    }
+
+    private fun displayName(uri: Uri): String {
+        return try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+            } ?: uri.lastPathSegment ?: "log"
+        } catch (_: Exception) {
+            uri.lastPathSegment ?: "log"
+        }
+    }
+
+    private fun decodeSnoopLog(uri: Uri) {
+        val key = readAuthKeyOrNull() ?: return
+        authKeyInput.text.clear()
+        snoopButton.isEnabled = false
+        appendDiagnostic("正在解析藍牙記錄，檔案大的話需要一點時間……")
+
+        Thread {
+            val message = try {
+                val name = displayName(uri)
+                val result = contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "無法開啟檔案" }
+                    XiaomiSnoopDecoder.decode(input, name, key)
+                }
+                val dir = getExternalFilesDir(null)
+                val reportFile = java.io.File(dir, "snoop_report.txt")
+                reportFile.writeText(result.report)
+                val saved = result.uploadedFiles.mapIndexed { i, bytes ->
+                    java.io.File(dir, "snoop_upload_${i + 1}.bin").apply { writeBytes(bytes) }.name
+                }
+                buildString {
+                    appendLine("藍牙記錄解析完成")
+                    appendLine()
+                    appendLine(result.summary)
+                    appendLine()
+                    appendLine("完整報告：${reportFile.absolutePath}")
+                    if (saved.isNotEmpty()) appendLine("還原的檔案：${saved.joinToString()}")
+                    appendLine()
+                    appendLine("（請把 snoop_report.txt 和還原的檔案上傳給開發者）")
+                    appendLine()
+                    append(result.report.take(3000))
+                }
+            } catch (e: Exception) {
+                "解析藍牙記錄失敗：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                key.fill(0)
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                appendDiagnostic(message)
+                snoopButton.isEnabled = true
+            }
+        }.start()
     }
 
     private fun confirmInstall() {
@@ -694,6 +779,11 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             setOnClickListener { confirmInstall() }
         }
 
+        snoopButton = Button(this).apply {
+            text = "解析藍牙記錄（需先輸入 Auth Key）"
+            setOnClickListener { startSnoopPick() }
+        }
+
         root.addView(title)
         root.addView(resultText)
         root.addView(authLabel)
@@ -704,6 +794,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         root.addView(watchfaceListButton)
         root.addView(pickImageButton)
         root.addView(installButton)
+        root.addView(snoopButton)
         root.addView(disconnectButton)
 
         setContentView(

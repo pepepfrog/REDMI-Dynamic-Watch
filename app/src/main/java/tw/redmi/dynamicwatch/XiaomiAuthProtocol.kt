@@ -168,6 +168,35 @@ internal class XiaomiAuthProtocol(
         }
     }
 
+    /**
+     * 給藍牙記錄解析用：由 Auth Key 與記錄中的兩個 nonce 算出雙向金鑰，
+     * 並用手錶的 HMAC 驗證金鑰是否正確。
+     * 回傳 (手錶→手機 金鑰, 手機→手錶 金鑰)；HMAC 不符回傳 null。
+     */
+    internal fun deriveCaptureKeys(
+        phoneNonce: ByteArray,
+        watchNonce: ByteArray,
+        watchHmac: ByteArray?
+    ): Pair<ByteArray, ByteArray>? {
+        val derived = deriveSessionKeys(secretKey, phoneNonce, watchNonce)
+        if (watchHmac != null) {
+            val expected = hmacSha256(
+                derived.decryptionKey,
+                concatenate(watchNonce, phoneNonce)
+            )
+            if (!MessageDigest.isEqual(expected, watchHmac)) {
+                derived.clear()
+                return null
+            }
+        }
+        val result = derived.decryptionKey.copyOf() to derived.encryptionKey.copyOf()
+        derived.clear()
+        return result
+    }
+
+    internal fun ctrWithKey(key: ByteArray, data: ByteArray): ByteArray =
+        aesCtrCrypt(key, data)
+
     fun decryptV2Message(ciphertext: ByteArray): ByteArray {
         val keys = sessionKeys
             ?: throw IOException("尚未建立 V2 加密金鑰。")
