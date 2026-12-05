@@ -51,8 +51,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     @Volatile
     private var pendingGenerateMode = InstallMode.ALBUM
 
-    /** FACE 路線使用的自製錶盤槽位 ID（30000–30999）。 */
-    private val faceWatchfaceId = Rw6FaceEncoder.CUSTOM_ID_MIN.toString()
+    /** FACE 路線使用的自製錶盤 ID（9 位；韌體在安裝請求就會擋掉非 9/12 位的 ID）。 */
+    private val faceWatchfaceId = Rw6FaceEncoder.FACE_TEST_ID.toString()
 
     private companion object {
         /** 同時在路上、還沒收到 ACK 的資料塊數上限（Mi Fitness 實測最多約 10 塊）。 */
@@ -332,7 +332,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 val pixels = loadScreenPixels(uri)
                 if (mode == InstallMode.FACE) {
                     val face = Rw6FaceEncoder.buildStaticFace(
-                        watchfaceId = Rw6FaceEncoder.CUSTOM_ID_MIN,
+                        watchfaceId = Rw6FaceEncoder.FACE_TEST_ID,
                         name = "RDW Face",
                         argb = pixels
                     )
@@ -722,6 +722,10 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     6L -> failInstall(
                         "手錶回 status 6：這台 6 Lite 的這版韌體仍然要求小米伺服器簽章，免簽章完整錶盤走不通。\n" +
                             "（相簿照片那條免簽章路線仍可正常使用。）"
+                    )
+                    3L -> failInstall(
+                        "手錶回 status 3（錶盤 ID 不合格）。這一版已經把 ID 改成 9 位（$faceWatchfaceId），" +
+                            "若還是 3，代表 6 Lite 這版韌體對完整錶盤的檢查比 ID 更嚴，再往下查。"
                     )
                     else -> failInstall("手錶拒絕安裝，status=${reply.prepareStatus}。")
                 }

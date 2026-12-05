@@ -22,6 +22,13 @@ internal object Rw6FaceEncoder {
     const val CUSTOM_ID_MIN = 30000L
     const val CUSTOM_ID_MAX = 30999L
 
+    /**
+     * 免簽章完整錶盤安裝測試用的 ID。小米韌體在 type 4/sub 4 安裝請求就會檢查 ID，
+     * 只接受 9 或 12 位英數（開源 AstroBox resutils：VALID_WATCHFACE_ID_LENGTHS=[9,12]），
+     * 之前用的 5 位「30000」會被回 status 3。這裡用一個不太會撞到商店錶盤的 9 位數字。
+     */
+    const val FACE_TEST_ID = 900000001L
+
     private const val THEME_COUNT = 5
     private const val IMAGE_RECORD_FLAG = 261
     private const val EMPTY_RECORD_FLAG = 256
@@ -51,8 +58,9 @@ internal object Rw6FaceEncoder {
         width: Int = SCREEN_WIDTH,
         height: Int = SCREEN_HEIGHT
     ): ByteArray {
-        require(watchfaceId in CUSTOM_ID_MIN..CUSTOM_ID_MAX) {
-            "錶盤 ID 必須在 $CUSTOM_ID_MIN–$CUSTOM_ID_MAX 之間"
+        val idLen = watchfaceId.toString().length
+        require(watchfaceId in CUSTOM_ID_MIN..CUSTOM_ID_MAX || idLen == 9 || idLen == 12) {
+            "錶盤 ID 必須在 $CUSTOM_ID_MIN–$CUSTOM_ID_MAX 之間，或為 9/12 位數字"
         }
         require(argb.size == width * height) { "像素數量與尺寸不符" }
 
