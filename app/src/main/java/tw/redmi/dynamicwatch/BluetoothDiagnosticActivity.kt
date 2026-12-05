@@ -822,7 +822,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                                 appendDiagnostic("手錶沒有主動回安裝結果，直接嘗試切換到自製錶盤……")
                                 installState = InstallState.IDLE
                                 autoRetryLeft = 0
-                                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                this@BluetoothDiagnosticActivity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                                 sendCommandInBackground(
                                     XiaomiWatchfaceInstaller.buildActivate(faceWatchfaceId),
                                     "切換錶盤"
