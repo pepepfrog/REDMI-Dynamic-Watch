@@ -159,6 +159,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 ) {
                     if (isFinishing || isDestroyed) return
 
+                    answerMusicRequest(message)
                     handleInstallMessage(message)
 
                     val watchfaceReport = buildWatchfaceListReport(message)
@@ -510,6 +511,35 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             }
             if (error != null) runOnUiThread { failInstall("準備上傳失敗：$error") }
         }.start()
+    }
+
+    /**
+     * 手錶會不定時送 type 18 / subtype 0 詢問音樂播放狀態。Mi Fitness 會馬上回
+     * type 18 / subtype 1；不回的話手錶過一陣子會主動關掉連線（上傳到一半斷線的原因）。
+     * 這裡照 Mi Fitness 的最小回應：music(20).info(1) { state = 0（沒在播放）, volume = 24 }。
+     */
+    private fun answerMusicRequest(message: XiaomiV2Transport.DataMessage) {
+        val command = try {
+            XiaomiProtoParser.parseCommand(message.body)
+        } catch (e: Exception) {
+            return
+        }
+        if (command.type != 18 || (command.subtype ?: 0) != 0) return
+
+        val reply = byteArrayOf(
+            0x08, 0x12, 0x10, 0x01, 0xA2.toByte(), 0x01, 0x06,
+            0x0A, 0x04, 0x08, 0x00, 0x10, 0x18
+        )
+        Thread {
+            try {
+                connectionManager.sendEncryptedCommand(
+                    XiaomiWatchfaceProtocol.CHANNEL_PROTOBUF_COMMAND,
+                    reply
+                )
+            } catch (_: Exception) {
+            }
+        }.start()
+        appendDiagnostic("已回覆手錶的音樂狀態詢問（type 18/sub 1）。")
     }
 
     private fun sendCommandInBackground(command: ByteArray, label: String) {
