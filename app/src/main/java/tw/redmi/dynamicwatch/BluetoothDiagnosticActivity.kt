@@ -33,11 +33,26 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     private lateinit var deviceButton: Button
     private lateinit var watchfaceListButton: Button
     private lateinit var pickImageButton: Button
+    private lateinit var pickFaceButton: Button
     private lateinit var installButton: Button
 
     /** App 產生的測試錶盤檔，安裝時使用。 */
     @Volatile
     private var generatedFace: ByteArray? = null
+
+    /** 兩種免簽章安裝路線：相簿照片（已驗證），或完整自製錶盤（實驗中）。 */
+    private enum class InstallMode { ALBUM, FACE }
+
+    /** 目前產生的檔案是哪種路線，決定安裝時用哪套指令。 */
+    @Volatile
+    private var installMode = InstallMode.ALBUM
+
+    /** 按下某個「選擇照片」鈕後、挑到圖片前，先記住要產生哪種檔案。 */
+    @Volatile
+    private var pendingGenerateMode = InstallMode.ALBUM
+
+    /** FACE 路線使用的自製錶盤槽位 ID（30000–30999）。 */
+    private val faceWatchfaceId = Rw6FaceEncoder.CUSTOM_ID_MIN.toString()
 
     private companion object {
         /** 同時在路上、還沒收到 ACK 的資料塊數上限（Mi Fitness 實測最多約 10 塊）。 */
@@ -304,28 +319,52 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     // ---------------- 產生與安裝測試錶盤 ----------------
 
     private fun generateFaceFromImage(uri: Uri) {
+        val mode = pendingGenerateMode
         pickImageButton.isEnabled = false
-        appendDiagnostic("正在把圖片轉成錶盤檔……")
+        pickFaceButton.isEnabled = false
+        appendDiagnostic(
+            if (mode == InstallMode.FACE) "正在把圖片包成自製 .face 錶盤檔……"
+            else "正在把圖片轉成錶盤檔……"
+        )
 
         Thread {
             val result = try {
                 val pixels = loadScreenPixels(uri)
-                val face = Rw6FaceEncoder.encodeAlbumRgb565(argb = pixels)
-                val file = java.io.File(getExternalFilesDir(null), "rdw_album.bin")
-                file.writeBytes(face)
-                generatedFace = face
-                "自訂照片影格產生完成\n\n" +
-                    "格式：raw RGB565 LE（${Rw6FaceEncoder.SCREEN_WIDTH}×${Rw6FaceEncoder.SCREEN_HEIGHT}）\n" +
-                    "大小：${face.size} bytes\n" +
-                    "已存到：${file.absolutePath}"
+                if (mode == InstallMode.FACE) {
+                    val face = Rw6FaceEncoder.buildStaticFace(
+                        watchfaceId = Rw6FaceEncoder.CUSTOM_ID_MIN,
+                        name = "RDW Face",
+                        argb = pixels
+                    )
+                    val file = java.io.File(getExternalFilesDir(null), "rdw_face.face")
+                    file.writeBytes(face)
+                    generatedFace = face
+                    installMode = InstallMode.FACE
+                    "自製錶盤檔（.face / lqsw）產生完成\n\n" +
+                        "槽位 ID：$faceWatchfaceId\n" +
+                        "大小：${face.size} bytes\n" +
+                        "已存到：${file.absolutePath}\n\n" +
+                        "按下方「寫入手錶」會用免簽章流程測試 6 Lite 收不收。"
+                } else {
+                    val face = Rw6FaceEncoder.encodeAlbumRgb565(argb = pixels)
+                    val file = java.io.File(getExternalFilesDir(null), "rdw_album.bin")
+                    file.writeBytes(face)
+                    generatedFace = face
+                    installMode = InstallMode.ALBUM
+                    "自訂照片影格產生完成\n\n" +
+                        "格式：raw RGB565 LE（${Rw6FaceEncoder.SCREEN_WIDTH}×${Rw6FaceEncoder.SCREEN_HEIGHT}）\n" +
+                        "大小：${face.size} bytes\n" +
+                        "已存到：${file.absolutePath}"
+                }
             } catch (e: Exception) {
-                "產生照片影格失敗：${e.message ?: e.javaClass.simpleName}"
+                "產生錶盤檔失敗：${e.message ?: e.javaClass.simpleName}"
             }
 
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 appendDiagnostic(result)
                 pickImageButton.isEnabled = true
+                pickFaceButton.isEnabled = true
                 installButton.isEnabled = generatedFace != null && disconnectButton.isEnabled
             }
         }.start()
@@ -462,16 +501,24 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
     private fun confirmInstall() {
         val face = generatedFace ?: return
-        val id = XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID
+        val (titleText, msgText) = if (installMode == InstallMode.FACE) {
+            "測試安裝自製錶盤（免簽章）？" to
+                "這會用免簽章的完整錶盤流程（type 4/sub 4 + 版本碼）把自製 .face 寫入手錶" +
+                    "（槽位 $faceWatchfaceId，${face.size} bytes），裝完自動切過去。\n\n" +
+                    "這是實驗性測試：如果 6 Lite 回 status 6，代表它仍要求簽章，會自動中止，不會影響手錶。\n" +
+                    "失敗或樣式不對時可以在 Mi Fitness 換回原本的錶盤。"
+        } else {
+            "把自訂照片設成手錶錶盤？" to
+                "這會用「自訂照片」流程（免簽章）把這張圖寫入手錶的相簿背景" +
+                    "（槽位 ${XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID}，${face.size} bytes）。\n\n" +
+                    "失敗時可以在 Mi Fitness 換回原本的錶盤。"
+        }
 
         AlertDialog.Builder(this)
-            .setTitle("把自訂照片設成手錶錶盤？")
-            .setMessage(
-                "這會用「自訂照片」流程（免簽章）把這張圖寫入手錶的相簿背景（槽位 $id，${face.size} bytes）。\n\n" +
-                    "失敗時可以在 Mi Fitness 換回原本的錶盤。"
-            )
+            .setTitle(titleText)
+            .setMessage(msgText)
             .setNegativeButton("取消", null)
-            .setPositiveButton("設定") { _, _ -> startInstall(face) }
+            .setPositiveButton(if (installMode == InstallMode.FACE) "測試" else "設定") { _, _ -> startInstall(face) }
             .show()
     }
 
@@ -483,6 +530,18 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
     private fun beginInstall(face: ByteArray) {
         installButton.isEnabled = false
+        if (installMode == InstallMode.FACE) {
+            installState = InstallState.WAIT_INSTALL_STATUS
+            appendDiagnostic(
+                "步驟 1/3：送出完整錶盤「安裝請求」（type 4/sub 4，含版本碼 ${XiaomiWatchfaceInstaller.DEFAULT_VERSION_CODE}），等待手錶回應……"
+            )
+            sendCommandInBackground(
+                XiaomiWatchfaceInstaller.buildInstallStart(faceWatchfaceId, face.size),
+                "安裝請求"
+            )
+            return
+        }
+
         installState = InstallState.WAIT_PREPARE_LIGHT
         appendDiagnostic("步驟 1/3：送出自訂照片「準備上傳」（type 4/sub 11），等待手錶回應……")
 
@@ -574,6 +633,11 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             return
         }
 
+        if (installMode == InstallMode.FACE) {
+            handleFaceMessage(command)
+            return
+        }
+
         when {
             XiaomiCustomPhotoInstaller.isPrepareResponse(command) &&
                 installState == InstallState.WAIT_PREPARE_LIGHT -> {
@@ -635,9 +699,76 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
     }
 
+    /** 處理免簽章完整錶盤（FACE）路線的手錶回應。 */
+    private fun handleFaceMessage(command: XiaomiProtoParser.Command) {
+        when {
+            XiaomiWatchfaceInstaller.isInstallResponse(command) &&
+                installState == InstallState.WAIT_INSTALL_STATUS -> {
+                val reply = XiaomiWatchfaceInstaller.parsePrepareReply(command)
+                if (reply.commandStatus != null && reply.commandStatus != 0L) {
+                    return failInstall("手錶命令層回報錯誤 status=${reply.commandStatus}。")
+                }
+                when (reply.prepareStatus) {
+                    0L, null -> {
+                        val face = generatedFace ?: return failInstall("錶盤檔不見了")
+                        installState = InstallState.WAIT_UPLOAD_ACK
+                        val sliceNote = reply.expectedSliceLength?.let { "，手錶建議每塊 $it bytes" } ?: ""
+                        appendDiagnostic("手錶同意安裝（免簽章，status=${reply.prepareStatus ?: "空=視為同意"}$sliceNote）。\n步驟 2/3：送出上傳請求（檔案類型 16）……")
+                        sendCommandInBackground(
+                            XiaomiWatchfaceInstaller.buildUploadRequest(face),
+                            "上傳請求"
+                        )
+                    }
+                    6L -> failInstall(
+                        "手錶回 status 6：這台 6 Lite 的這版韌體仍然要求小米伺服器簽章，免簽章完整錶盤走不通。\n" +
+                            "（相簿照片那條免簽章路線仍可正常使用。）"
+                    )
+                    else -> failInstall("手錶拒絕安裝，status=${reply.prepareStatus}。")
+                }
+            }
+
+            XiaomiWatchfaceInstaller.isUploadResponse(command) &&
+                installState == InstallState.WAIT_UPLOAD_ACK -> {
+                val ack = XiaomiWatchfaceInstaller.parseUploadAck(command)
+                    ?: return failInstall("上傳回應缺少 dataUploadAck。")
+                if (ack.unknown2 != 0L) {
+                    return failInstall("上傳回應異常：unknown2=${ack.unknown2}")
+                }
+                if (ack.resumePosition != 0L) {
+                    appendDiagnostic("手錶回報 resumePosition=${ack.resumePosition}（先從頭傳）")
+                }
+                val chunkSize = ack.chunkSize ?: XiaomiWatchfaceInstaller.DEFAULT_CHUNK_SIZE
+                installState = InstallState.UPLOADING
+                uploadChunks(chunkSize)
+            }
+
+            XiaomiWatchfaceInstaller.isInstallResultResponse(command) &&
+                installState == InstallState.WAIT_FINISH -> {
+                val code = command.status
+                if (code != null && code != 0L) {
+                    return failInstall("手錶回報安裝失敗（type 4/sub 5，status=$code）。")
+                }
+                appendDiagnostic("手錶回報安裝成功（type 4/sub 5）。\n步驟 3/3：切換到剛裝好的錶盤（type 4/sub 1）……")
+                installState = InstallState.IDLE
+                autoRetryLeft = 0
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                sendCommandInBackground(
+                    XiaomiWatchfaceInstaller.buildActivate(faceWatchfaceId),
+                    "切換錶盤"
+                )
+                appendDiagnostic("完成！如果手錶換成了自製錶盤，代表 6 Lite 接受免簽章完整錶盤，接下來就能加動畫元件了。")
+                installButton.isEnabled = disconnectButton.isEnabled
+            }
+        }
+    }
+
     private fun uploadChunks(chunkSize: Int) {
-        val face = generatedFace ?: return failInstall("照片影格不見了")
-        val chunks = XiaomiCustomPhotoInstaller.buildChunks(face, chunkSize)
+        val face = generatedFace ?: return failInstall("錶盤檔不見了")
+        val chunks = if (installMode == InstallMode.FACE) {
+            XiaomiWatchfaceInstaller.buildChunks(face, chunkSize)
+        } else {
+            XiaomiCustomPhotoInstaller.buildChunks(face, chunkSize)
+        }
         appendDiagnostic("步驟 3/3：開始傳送，共 ${chunks.size} 塊（每塊 $chunkSize bytes）……")
         connectionManager.quietPackets = true
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -684,6 +815,22 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     connectionManager.quietPackets = false
                     installState = InstallState.WAIT_FINISH
                     appendDiagnostic("檔案已全部送出，等待手錶回報安裝結果……")
+                    // FACE 路線保險：萬一手錶不主動回 sub5，4 秒後仍直接切換，避免卡在等待。
+                    if (installMode == InstallMode.FACE) {
+                        installButton.postDelayed({
+                            if (!isFinishing && !isDestroyed && installState == InstallState.WAIT_FINISH) {
+                                appendDiagnostic("手錶沒有主動回安裝結果，直接嘗試切換到自製錶盤……")
+                                installState = InstallState.IDLE
+                                autoRetryLeft = 0
+                                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                sendCommandInBackground(
+                                    XiaomiWatchfaceInstaller.buildActivate(faceWatchfaceId),
+                                    "切換錶盤"
+                                )
+                                installButton.isEnabled = disconnectButton.isEnabled
+                            }
+                        }, 4000L)
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -897,11 +1044,22 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         pickImageButton = Button(this).apply {
             text = "選擇照片產生自訂錶盤影格"
-            setOnClickListener { imagePicker.launch("image/*") }
+            setOnClickListener {
+                pendingGenerateMode = InstallMode.ALBUM
+                imagePicker.launch("image/*")
+            }
+        }
+
+        pickFaceButton = Button(this).apply {
+            text = "選擇照片產生自製錶盤（.face，免簽章測試）"
+            setOnClickListener {
+                pendingGenerateMode = InstallMode.FACE
+                imagePicker.launch("image/*")
+            }
         }
 
         installButton = Button(this).apply {
-            text = "設成手錶自訂照片錶盤（會寫入手錶）"
+            text = "寫入手錶（會依上面選的路線安裝）"
             isEnabled = false
             setOnClickListener { confirmInstall() }
         }
@@ -920,6 +1078,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         root.addView(connectButton)
         root.addView(watchfaceListButton)
         root.addView(pickImageButton)
+        root.addView(pickFaceButton)
         root.addView(installButton)
         root.addView(snoopButton)
         root.addView(disconnectButton)

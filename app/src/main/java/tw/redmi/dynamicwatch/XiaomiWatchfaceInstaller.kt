@@ -20,20 +20,40 @@ internal object XiaomiWatchfaceInstaller {
 
     const val COMMAND_TYPE_DATA_UPLOAD = 22
     const val SUBTYPE_UPLOAD_START = 0
+    const val SUBTYPE_WATCHFACE_SET = 1
     const val SUBTYPE_WATCHFACE_INSTALL = 4
+    const val SUBTYPE_WATCHFACE_INSTALL_RESULT = 5
     const val UPLOAD_TYPE_WATCHFACE = 16
     const val DEFAULT_CHUNK_SIZE = 2048
 
-    /** type 4 / subtype 4 */
-    fun buildInstallStart(watchfaceId: String, size: Int): ByteArray {
+    /** 免簽章安裝用的版本碼（參考開源 Redmi Watch 5 Active 實測：韌體要求 field 3 = 65536）。 */
+    const val DEFAULT_VERSION_CODE = 65536L
+
+    /**
+     * type 4 / subtype 4：watchface(6).installStart(6){ 1:id, 2:size, 3:versionCode }。
+     * 關鍵差異是補上 field 3 版本碼——Redmi Watch 5 Active 實測沒帶就回 status 6，
+     * 帶了就不需要小米伺服器簽章。
+     */
+    fun buildInstallStart(watchfaceId: String, size: Int, versionCode: Long = DEFAULT_VERSION_CODE): ByteArray {
         val start = Proto()
             .string(1, watchfaceId)
             .varint(2, size.toLong())
+            .varint(3, versionCode)
             .build()
         val watchface = Proto().bytes(6, start).build()
         return Proto()
             .varint(1, XiaomiWatchfaceProtocol.COMMAND_TYPE_WATCHFACE.toLong())
             .varint(2, SUBTYPE_WATCHFACE_INSTALL.toLong())
+            .bytes(6, watchface)
+            .build()
+    }
+
+    /** type 4 / subtype 1：切換到指定錶盤。watchface(6){ 2:id }。 */
+    fun buildActivate(watchfaceId: String): ByteArray {
+        val watchface = Proto().string(2, watchfaceId).build()
+        return Proto()
+            .varint(1, XiaomiWatchfaceProtocol.COMMAND_TYPE_WATCHFACE.toLong())
+            .varint(2, SUBTYPE_WATCHFACE_SET.toLong())
             .bytes(6, watchface)
             .build()
     }
@@ -57,17 +77,45 @@ internal object XiaomiWatchfaceInstaller {
         command.type == XiaomiWatchfaceProtocol.COMMAND_TYPE_WATCHFACE &&
             command.subtype == SUBTYPE_WATCHFACE_INSTALL
 
+    fun isInstallResultResponse(command: XiaomiProtoParser.Command): Boolean =
+        command.type == XiaomiWatchfaceProtocol.COMMAND_TYPE_WATCHFACE &&
+            command.subtype == SUBTYPE_WATCHFACE_INSTALL_RESULT
+
     fun isUploadResponse(command: XiaomiProtoParser.Command): Boolean =
         command.type == COMMAND_TYPE_DATA_UPLOAD &&
             (command.subtype ?: 0) == SUBTYPE_UPLOAD_START
 
-    /** 回傳 watchface.installStatus；沒有這個欄位時回傳 null。 */
-    fun parseInstallStatus(command: XiaomiProtoParser.Command): Long? {
-        val watchface = command.fields.firstOrNull { it.number == 6 }?.bytes ?: return null
-        return XiaomiProtoParser.parseFields(watchface)
-            .firstOrNull { it.number == 5 && it.varint != null }
-            ?.varint
+    data class PrepareReply(
+        /** 0 = 可以上傳；其他值或 null 代表手錶拒絕或沒給狀態。 */
+        val prepareStatus: Long?,
+        /** 命令層 status（field 100）；非 0 代表命令出錯。 */
+        val commandStatus: Long?,
+        val expectedSliceLength: Int?
+    )
+
+    /**
+     * 解析 type 4/sub 4 的回應。手錶可能用兩種格式回：
+     *   watchface(6).field5 = installStatus（舊版 / 平鋪）
+     *   watchface(6).field9 = Watchface.9{ 2:prepareStatus, 4:expectedSliceLength }（新版巢狀）
+     */
+    fun parsePrepareReply(command: XiaomiProtoParser.Command): PrepareReply {
+        val watchface = command.fields.firstOrNull { it.number == 6 }?.bytes
+        val wfFields = watchface?.let { XiaomiProtoParser.parseFields(it) }
+        val flatStatus = wfFields?.firstOrNull { it.number == 5 && it.varint != null }?.varint
+        val nested = wfFields?.firstOrNull { it.number == 9 }?.bytes
+            ?.let { XiaomiProtoParser.parseFields(it) }
+        val nestedStatus = nested?.firstOrNull { it.number == 2 && it.varint != null }?.varint
+        val slice = nested?.firstOrNull { it.number == 4 && it.varint != null }?.varint?.toInt()
+        return PrepareReply(
+            prepareStatus = flatStatus ?: nestedStatus,
+            commandStatus = command.status,
+            expectedSliceLength = slice
+        )
     }
+
+    /** 回傳 watchface.installStatus；沒有這個欄位時回傳 null。 */
+    fun parseInstallStatus(command: XiaomiProtoParser.Command): Long? =
+        parsePrepareReply(command).prepareStatus
 
     data class UploadAck(
         val unknown2: Long,
