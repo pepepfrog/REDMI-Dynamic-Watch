@@ -54,6 +54,9 @@ class XiaomiV2Transport internal constructor(
     private val pendingAcks =
         ConcurrentHashMap<Int, CompletableFuture<Boolean>>()
 
+    /** 已送出、還沒收到 ACK 的 Data 封包序號（依送出順序）。手錶的 ACK 是累積確認。 */
+    private val sendOrder = java.util.ArrayDeque<Int>()
+
     @Synchronized
     fun sendEncryptedCommand(
         channel: Int,
@@ -144,6 +147,18 @@ class XiaomiV2Transport internal constructor(
      */
     fun onAckReceived(sequence: Int) {
         require(sequence in 0..255)
+        // 手錶的 ACK 是累積確認：收到 seq N 代表 N 以前送出的封包都收到了
+        // （Mi Fitness 連續送多塊，手錶大約每 6 塊才回一次 ACK）。
+        synchronized(sendOrder) {
+            if (sendOrder.contains(sequence)) {
+                while (true) {
+                    val s = sendOrder.pollFirst() ?: break
+                    pendingAcks[s]?.complete(true)
+                    if (s == sequence) break
+                }
+                return
+            }
+        }
         pendingAcks[sequence]?.complete(true)
     }
 
@@ -187,6 +202,7 @@ class XiaomiV2Transport internal constructor(
         }
 
         pendingAcks.clear()
+        synchronized(sendOrder) { sendOrder.clear() }
     }
 
     @Synchronized
@@ -335,15 +351,14 @@ class XiaomiV2Transport internal constructor(
 
         val sequence = allocateSequence()
 
-        if (pendingAcks.containsKey(sequence)) {
-            throw IOException(
-                "Sequence=$sequence 尚有未完成的 ACK。"
-            )
-        }
+        // 序號只有 0..255 會循環；繞回來時舊的紀錄（例如沒人等待的音樂回覆）已經過期，直接取代。
+        pendingAcks.remove(sequence)?.complete(false)
+        synchronized(sendOrder) { sendOrder.remove(sequence) }
 
         val future = CompletableFuture<Boolean>()
 
         pendingAcks[sequence] = future
+        synchronized(sendOrder) { sendOrder.addLast(sequence) }
 
         try {
             writeFrame(

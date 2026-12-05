@@ -39,6 +39,11 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     @Volatile
     private var generatedFace: ByteArray? = null
 
+    private companion object {
+        /** 同時在路上、還沒收到 ACK 的資料塊數上限（Mi Fitness 實測最多約 10 塊）。 */
+        const val UPLOAD_WINDOW = 10
+    }
+
     private enum class InstallState { IDLE, WAIT_PREPARE_LIGHT, WAIT_INSTALL_STATUS, WAIT_UPLOAD_ACK, UPLOADING, WAIT_FINISH }
 
     /** 傳送中斷線時，重連成功後自動重傳的剩餘次數。 */
@@ -639,21 +644,41 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         Thread {
             try {
-                chunks.forEachIndexed { i, chunk ->
-                    if (installState != InstallState.UPLOADING) return@Thread
-                    val seq = connectionManager.sendPlaintextCommand(
-                        XiaomiCustomPhotoInstaller.CHANNEL_FILE_DATA,
-                        chunk
-                    )
+                // 照 Mi Fitness 的做法連續送，不要每塊都等 ACK：手錶大約每 6 塊才回一次
+                // 累積 ACK，逐塊等待會讓每塊卡 1.3 秒，整張圖要傳 4 分多鐘。
+                val window = UPLOAD_WINDOW
+                val inFlight = java.util.ArrayDeque<Pair<Int, Int>>() // (序號, 第幾塊)
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                var lastReported = 0
+
+                fun awaitOldest() {
+                    val (seq, index) = inFlight.pollFirst() ?: return
                     if (!connectionManager.awaitCommandAck(seq, 10000L)) {
-                        throw java.io.IOException("第 ${i + 1} 塊沒有收到 ACK")
+                        throw java.io.IOException("第 ${index + 1} 塊等 10 秒都沒有收到 ACK")
                     }
-                    val done = i + 1
-                    if (done == chunks.size || done % 5 == 0) {
+                    val done = index + 1
+                    if (done == chunks.size || done - lastReported >= 20) {
+                        lastReported = done
                         runOnUiThread {
                             appendDiagnostic("已傳送 $done/${chunks.size} 塊（${done * 100 / chunks.size}%）")
                         }
                     }
+                }
+
+                chunks.forEachIndexed { i, chunk ->
+                    if (installState != InstallState.UPLOADING) return@Thread
+                    while (inFlight.size >= window) awaitOldest()
+                    val seq = connectionManager.sendPlaintextCommand(
+                        XiaomiCustomPhotoInstaller.CHANNEL_FILE_DATA,
+                        chunk
+                    )
+                    inFlight.addLast(seq to i)
+                }
+                while (inFlight.isNotEmpty()) awaitOldest()
+
+                val seconds = (android.os.SystemClock.elapsedRealtime() - startedAt) / 1000.0
+                runOnUiThread {
+                    appendDiagnostic(String.format(java.util.Locale.ROOT, "傳送耗時 %.1f 秒。", seconds))
                 }
                 runOnUiThread {
                     connectionManager.quietPackets = false
