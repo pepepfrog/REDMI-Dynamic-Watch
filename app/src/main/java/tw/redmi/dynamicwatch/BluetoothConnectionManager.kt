@@ -97,6 +97,10 @@ class BluetoothConnectionManager(
      * Sends an authenticated and encrypted V2 command.
      * The command must already be encoded as a Xiaomi Protobuf command.
      */
+    /** 上傳大檔時設成 true，避免每個封包都寫一行診斷紀錄。 */
+    @Volatile
+    var quietPackets = false
+
     fun sendEncryptedCommand(channel: Int, command: ByteArray): Int {
         val transport = activeTransport
             ?: throw IOException("尚未建立已認證的 V2 傳輸連線。")
@@ -122,7 +126,7 @@ class BluetoothConnectionManager(
             command.copyOf()
         )
 
-        postStatus("已送出明文命令，Sequence=$sequence。")
+        if (!quietPackets) postStatus("已送出明文命令，Sequence=$sequence。")
         return sequence
     }
 
@@ -218,7 +222,7 @@ class BluetoothConnectionManager(
 
                 if (attempt < maxReconnectAttempts) {
                     postStatus(
-                        "連線中斷，2 秒後重新連線（$attempt/$maxReconnectAttempts）……"
+                        "連線中斷（$finalError），2 秒後重新連線（$attempt/$maxReconnectAttempts）……"
                     )
 
                     try {
@@ -609,7 +613,7 @@ class BluetoothConnectionManager(
 
                     transport.onAckReceived(packet.sequence)
 
-                    postStatus(
+                    if (!quietPackets) postStatus(
                         "收到 V2 ACK，Sequence=${packet.sequence}。"
                     )
                 }

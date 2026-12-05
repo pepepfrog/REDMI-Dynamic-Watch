@@ -39,7 +39,14 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     @Volatile
     private var generatedFace: ByteArray? = null
 
-    private enum class InstallState { IDLE, WAIT_INSTALL_STATUS, WAIT_UPLOAD_ACK, UPLOADING, WAIT_FINISH }
+    private enum class InstallState { IDLE, WAIT_PREPARE_LIGHT, WAIT_INSTALL_STATUS, WAIT_UPLOAD_ACK, UPLOADING, WAIT_FINISH }
+
+    /** 傳送中斷線時，重連成功後自動重傳的剩餘次數。 */
+    @Volatile
+    private var autoRetryLeft = 0
+
+    @Volatile
+    private var retryAfterReconnect = false
 
     @Volatile
     private var installState = InstallState.IDLE
@@ -102,6 +109,13 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     deviceButton.isEnabled = false
                     watchfaceListButton.isEnabled = true
                     installButton.isEnabled = generatedFace != null
+
+                    val face = generatedFace
+                    if (retryAfterReconnect && face != null) {
+                        retryAfterReconnect = false
+                        appendDiagnostic("已重新連線，自動重新上傳自訂照片（剩 $autoRetryLeft 次）……")
+                        beginInstall(face)
+                    }
                 }
 
                 override fun onDisconnected(message: String) {
@@ -114,6 +128,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     deviceButton.isEnabled = true
                     watchfaceListButton.isEnabled = false
                     installButton.isEnabled = false
+                    retryAfterReconnect = false
+                    connectionManager.quietPackets = false
                     if (installState != InstallState.IDLE) {
                         appendDiagnostic("連線中斷，錶盤安裝已中止。")
                         installState = InstallState.IDLE
@@ -130,6 +146,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     deviceButton.isEnabled = true
                     watchfaceListButton.isEnabled = false
                     installButton.isEnabled = false
+                    retryAfterReconnect = false
+                    connectionManager.quietPackets = false
                     if (installState != InstallState.IDLE) {
                         appendDiagnostic("連線中斷，錶盤安裝已中止。")
                         installState = InstallState.IDLE
@@ -452,18 +470,46 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     }
 
     private fun startInstall(face: ByteArray) {
+        autoRetryLeft = 2
+        retryAfterReconnect = false
+        beginInstall(face)
+    }
+
+    private fun beginInstall(face: ByteArray) {
         installButton.isEnabled = false
-        installState = InstallState.WAIT_INSTALL_STATUS
+        installState = InstallState.WAIT_PREPARE_LIGHT
         appendDiagnostic("步驟 1/3：送出自訂照片「準備上傳」（type 4/sub 11），等待手錶回應……")
 
         sendCommandInBackground(
-            XiaomiCustomPhotoInstaller.buildPrepare(
-                XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID,
-                face,
-                "RDW Photo"
-            ),
-            "準備上傳"
+            XiaomiCustomPhotoInstaller.buildPrepareLight(XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID),
+            "準備上傳（前導）"
         )
+    }
+
+    /** 前導 sub 11 通過後，照 Mi Fitness 的順序送 type 2/sub 67，再送完整的 sub 11。 */
+    private fun sendFullPrepare(face: ByteArray) {
+        installState = InstallState.WAIT_INSTALL_STATUS
+        Thread {
+            val error = try {
+                val seq = connectionManager.sendEncryptedCommand(
+                    XiaomiWatchfaceProtocol.CHANNEL_PROTOBUF_COMMAND,
+                    XiaomiCustomPhotoInstaller.buildSystem67()
+                )
+                connectionManager.awaitCommandAck(seq)
+                val seq2 = connectionManager.sendEncryptedCommand(
+                    XiaomiWatchfaceProtocol.CHANNEL_PROTOBUF_COMMAND,
+                    XiaomiCustomPhotoInstaller.buildPrepare(
+                        XiaomiCustomPhotoInstaller.ALBUM_WATCHFACE_ID,
+                        face,
+                        "RDW Photo"
+                    )
+                )
+                if (connectionManager.awaitCommandAck(seq2)) null else "手錶沒有回 ACK"
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+            if (error != null) runOnUiThread { failInstall("準備上傳失敗：$error") }
+        }.start()
     }
 
     private fun sendCommandInBackground(command: ByteArray, label: String) {
@@ -495,6 +541,15 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
         when {
             XiaomiCustomPhotoInstaller.isPrepareResponse(command) &&
+                installState == InstallState.WAIT_PREPARE_LIGHT -> {
+                val status = XiaomiCustomPhotoInstaller.parsePrepareStatus(command)
+                if (status != 0L) return failInstall("手錶拒絕前導準備，status=${status ?: "未提供"}。")
+                val face = generatedFace ?: return failInstall("照片影格不見了")
+                appendDiagnostic("前導準備通過，送出完整準備資訊……")
+                sendFullPrepare(face)
+            }
+
+            XiaomiCustomPhotoInstaller.isPrepareResponse(command) &&
                 installState == InstallState.WAIT_INSTALL_STATUS -> {
                 val status = XiaomiCustomPhotoInstaller.parsePrepareStatus(command)
                 when (status) {
@@ -516,10 +571,12 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 val ack = XiaomiCustomPhotoInstaller.parseUploadAck(command)
                     ?: return failInstall("上傳回應缺少 dataUploadAck。")
 
-                if (ack.unknown2 != 0L || ack.resumePosition != 0L) {
-                    return failInstall(
-                        "上傳回應異常：unknown2=${ack.unknown2}，resumePosition=${ack.resumePosition}"
-                    )
+                if (ack.unknown2 != 0L) {
+                    return failInstall("上傳回應異常：unknown2=${ack.unknown2}")
+                }
+                if (ack.resumePosition != 0L) {
+                    // 先記錄下來弄清楚單位，這一版仍從頭傳。
+                    appendDiagnostic("手錶回報 resumePosition=${ack.resumePosition}（先從頭傳）")
                 }
 
                 val chunkSize = ack.chunkSize ?: XiaomiCustomPhotoInstaller.DEFAULT_CHUNK_SIZE
@@ -536,6 +593,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                         "請看手錶畫面，在手錶上把錶盤切到自訂照片／相簿錶盤確認。"
                 )
                 installState = InstallState.IDLE
+                autoRetryLeft = 0
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 installButton.isEnabled = disconnectButton.isEnabled
             }
         }
@@ -545,6 +604,8 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         val face = generatedFace ?: return failInstall("照片影格不見了")
         val chunks = XiaomiCustomPhotoInstaller.buildChunks(face, chunkSize)
         appendDiagnostic("步驟 3/3：開始傳送，共 ${chunks.size} 塊（每塊 $chunkSize bytes）……")
+        connectionManager.quietPackets = true
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         Thread {
             try {
@@ -565,17 +626,28 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                     }
                 }
                 runOnUiThread {
+                    connectionManager.quietPackets = false
                     installState = InstallState.WAIT_FINISH
                     appendDiagnostic("檔案已全部送出，等待手錶回報安裝結果……")
                 }
             } catch (e: Exception) {
-                runOnUiThread { failInstall("傳送失敗：${e.message ?: e.javaClass.simpleName}") }
+                runOnUiThread {
+                    val reason = "傳送失敗：${e.message ?: e.javaClass.simpleName}"
+                    if (autoRetryLeft > 0) {
+                        autoRetryLeft--
+                        retryAfterReconnect = true
+                        appendDiagnostic("$reason\n等 App 自動重新連線後會再試一次。")
+                    }
+                    failInstall(reason)
+                }
             }
         }.start()
     }
 
     private fun failInstall(reason: String) {
         if (isFinishing || isDestroyed) return
+        connectionManager.quietPackets = false
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         installState = InstallState.IDLE
         appendDiagnostic("錶盤安裝中止\n$reason")
         installButton.isEnabled = generatedFace != null && disconnectButton.isEnabled

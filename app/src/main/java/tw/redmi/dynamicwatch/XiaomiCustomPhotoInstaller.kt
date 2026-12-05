@@ -44,6 +44,35 @@ internal object XiaomiCustomPhotoInstaller {
     /** Mi Fitness 自訂照片用的「相簿」錶盤槽位 ID。 */
     const val ALBUM_WATCHFACE_ID = "20230"
 
+    /** type 4 / subtype 11 精簡版：Mi Fitness 在正式準備前會先送一次（只帶 id）。 */
+    fun buildPrepareLight(watchfaceId: String): ByteArray {
+        val prepare = Proto()
+            .string(1, watchfaceId)
+            .varint(2, 1)
+            .bytes(13, byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte()))
+            .build()
+        val watchface = Proto().bytes(12, prepare).build()
+        return Proto()
+            .varint(1, XiaomiWatchfaceProtocol.COMMAND_TYPE_WATCHFACE.toLong())
+            .varint(2, SUBTYPE_CUSTOM_PREPARE.toLong())
+            .bytes(6, watchface)
+            .build()
+    }
+
+    /**
+     * type 2 / subtype 67：system(4).field46 { 1 = 5 }。
+     * Mi Fitness 在兩次 subtype 11 之間送出，用途未知，照抄以符合原流程。
+     */
+    fun buildSystem67(): ByteArray {
+        val inner = Proto().varint(1, 5).build()
+        val system = Proto().bytes(46, inner).build()
+        return Proto()
+            .varint(1, 2)
+            .varint(2, 67)
+            .bytes(4, system)
+            .build()
+    }
+
     /** type 4 / subtype 11：準備上傳自訂照片。 */
     fun buildPrepare(watchfaceId: String, file: ByteArray, name: String): ByteArray {
         val md5Hex = md5(file).joinToString("") { "%02x".format(it) }
