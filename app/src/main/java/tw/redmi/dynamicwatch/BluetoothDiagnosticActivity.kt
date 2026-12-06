@@ -34,6 +34,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
     private lateinit var watchfaceListButton: Button
     private lateinit var pickImageButton: Button
     private lateinit var pickFaceButton: Button
+    private lateinit var minFaceButton: Button
     private lateinit var installButton: Button
 
     /** App 產生的測試錶盤檔，安裝時使用。 */
@@ -318,10 +319,56 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
     // ---------------- 產生與安裝測試錶盤 ----------------
 
+    /**
+     * 產生一張純色的最小 .face：背景只有一種顏色，LZ4 幾乎壓到底，整個檔只有幾 KB。
+     * 用來判斷手錶的 status 3（空間不足）是「總空間滿了」還是「單張錶盤有大小上限」：
+     * 連這麼小的檔都回 3 → 是總空間；小檔可以、照片不行 → 是單張大小上限。
+     */
+    private fun generateMinimalFace() {
+        pickImageButton.isEnabled = false
+        pickFaceButton.isEnabled = false
+        minFaceButton.isEnabled = false
+        appendDiagnostic("正在產生純色最小測試錶盤……")
+
+        Thread {
+            val result = try {
+                val pixels = IntArray(Rw6FaceEncoder.SCREEN_WIDTH * Rw6FaceEncoder.SCREEN_HEIGHT) {
+                    0xFF203040.toInt() // 深藍灰，單一顏色
+                }
+                val face = Rw6FaceEncoder.buildStaticFace(
+                    watchfaceId = Rw6FaceEncoder.FACE_TEST_ID,
+                    name = "RDW Mini",
+                    argb = pixels
+                )
+                val file = java.io.File(getExternalFilesDir(null), "rdw_face_min.face")
+                file.writeBytes(face)
+                generatedFace = face
+                installMode = InstallMode.FACE
+                "純色最小測試錶盤產生完成\n\n" +
+                    "槽位 ID：$faceWatchfaceId\n" +
+                    "大小：${face.size} bytes\n" +
+                    "已存到：${file.absolutePath}\n\n" +
+                    "按下方「寫入手錶」測試。這麼小還回空間不足，就是手錶總空間滿了。"
+            } catch (e: Exception) {
+                "產生最小測試錶盤失敗：${e.message ?: e.javaClass.simpleName}"
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                appendDiagnostic(result)
+                pickImageButton.isEnabled = true
+                pickFaceButton.isEnabled = true
+                minFaceButton.isEnabled = true
+                installButton.isEnabled = generatedFace != null && disconnectButton.isEnabled
+            }
+        }.start()
+    }
+
     private fun generateFaceFromImage(uri: Uri) {
         val mode = pendingGenerateMode
         pickImageButton.isEnabled = false
         pickFaceButton.isEnabled = false
+        minFaceButton.isEnabled = false
         appendDiagnostic(
             if (mode == InstallMode.FACE) "正在把圖片包成自製 .face 錶盤檔……"
             else "正在把圖片轉成錶盤檔……"
@@ -365,6 +412,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                 appendDiagnostic(result)
                 pickImageButton.isEnabled = true
                 pickFaceButton.isEnabled = true
+                minFaceButton.isEnabled = true
                 installButton.isEnabled = generatedFace != null && disconnectButton.isEnabled
             }
         }.start()
@@ -699,6 +747,21 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         }
     }
 
+    /** PrepareStatus enum（小米 wear_common.proto）對照，給診斷訊息用。 */
+    private fun prepareStatusName(status: Long?): String = when (status) {
+        0L -> "READY 可以上傳"
+        1L -> "BUSY 忙碌中"
+        2L -> "DUPLICATED 已存在同一個"
+        3L -> "LOW_STORAGE 空間不足"
+        4L -> "LOW_BATTERY 電量不足"
+        5L -> "DOWNGRADE 版本倒退"
+        6L -> "OP_NOT_SUPPORT 不支援此操作"
+        7L -> "EXCEED_QUANTITY_LIMIT 超過數量上限"
+        8L -> "NETWORK_ERROR 網路錯誤"
+        255L -> "FAILED 失敗"
+        else -> "未知"
+    }
+
     /** 處理免簽章完整錶盤（FACE）路線的手錶回應。 */
     private fun handleFaceMessage(command: XiaomiProtoParser.Command) {
         when {
@@ -719,15 +782,14 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
                             "上傳請求"
                         )
                     }
-                    6L -> failInstall(
-                        "手錶回 status 6：這台 6 Lite 的這版韌體仍然要求小米伺服器簽章，免簽章完整錶盤走不通。\n" +
-                            "（相簿照片那條免簽章路線仍可正常使用。）"
-                    )
                     3L -> failInstall(
-                        "手錶回 status 3（錶盤 ID 不合格）。這一版已經把 ID 改成 9 位（$faceWatchfaceId），" +
-                            "若還是 3，代表 6 Lite 這版韌體對完整錶盤的檢查比 ID 更嚴，再往下查。"
+                        "手錶回 status 3 = LOW_STORAGE（空間不足）。好消息：安裝請求本身已被接受，只差空間。\n" +
+                            "請在 Mi Fitness 刪掉幾個手錶上的錶盤（留 1～2 個）再試；或先用「最小測試錶盤」測。"
                     )
-                    else -> failInstall("手錶拒絕安裝，status=${reply.prepareStatus}。")
+                    6L -> failInstall(
+                        "手錶回 status 6 = OP_NOT_SUPPORT（不支援此操作）。這版韌體不接受這個安裝請求。"
+                    )
+                    else -> failInstall("手錶拒絕安裝，status=${reply.prepareStatus}（${prepareStatusName(reply.prepareStatus)}）。")
                 }
             }
 
@@ -748,11 +810,13 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
 
             XiaomiWatchfaceInstaller.isInstallResultResponse(command) &&
                 installState == InstallState.WAIT_FINISH -> {
-                val code = command.status
-                if (code != null && code != 0L) {
-                    return failInstall("手錶回報安裝失敗（type 4/sub 5，status=$code）。")
+                // InstallResult.Code：2 INSTALL_SUCCESS / 3 INSTALL_USED 代表成功；0/1 代表失敗。
+                val code = XiaomiWatchfaceInstaller.parseInstallResultCode(command)
+                if (code != null && code != 2L && code != 3L) {
+                    val name = if (code == 0L) "VERIFY_FAILED 驗證失敗" else "INSTALL_FAILED 安裝失敗"
+                    return failInstall("手錶回報安裝失敗（type 4/sub 5，code=$code $name）。")
                 }
-                appendDiagnostic("手錶回報安裝成功（type 4/sub 5）。\n步驟 3/3：切換到剛裝好的錶盤（type 4/sub 1）……")
+                appendDiagnostic("手錶回報安裝成功（type 4/sub 5，code=${code ?: "空"}）。\n步驟 3/3：切換到剛裝好的錶盤（type 4/sub 1）……")
                 installState = InstallState.IDLE
                 autoRetryLeft = 0
                 window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1062,6 +1126,11 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
             }
         }
 
+        minFaceButton = Button(this).apply {
+            text = "產生最小測試錶盤（純色，約數 KB，測空間上限）"
+            setOnClickListener { generateMinimalFace() }
+        }
+
         installButton = Button(this).apply {
             text = "寫入手錶（會依上面選的路線安裝）"
             isEnabled = false
@@ -1083,6 +1152,7 @@ class BluetoothDiagnosticActivity : ComponentActivity() {
         root.addView(watchfaceListButton)
         root.addView(pickImageButton)
         root.addView(pickFaceButton)
+        root.addView(minFaceButton)
         root.addView(installButton)
         root.addView(snoopButton)
         root.addView(disconnectButton)

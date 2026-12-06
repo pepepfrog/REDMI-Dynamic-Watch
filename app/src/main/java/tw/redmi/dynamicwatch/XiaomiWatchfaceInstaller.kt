@@ -85,6 +85,20 @@ internal object XiaomiWatchfaceInstaller {
         command.type == COMMAND_TYPE_DATA_UPLOAD &&
             (command.subtype ?: 0) == SUBTYPE_UPLOAD_START
 
+    /**
+     * 解析 type 4/sub 5 的安裝結果碼：watchface(6).installResult(7){ 2:code }。
+     * InstallResult.Code：0 VERIFY_FAILED、1 INSTALL_FAILED、2 INSTALL_SUCCESS、3 INSTALL_USED。
+     * 2 或 3 代表成功。沒有這個欄位時回傳 null。
+     */
+    fun parseInstallResultCode(command: XiaomiProtoParser.Command): Long? {
+        val watchface = command.fields.firstOrNull { it.number == 6 }?.bytes ?: return null
+        val result = XiaomiProtoParser.parseFields(watchface)
+            .firstOrNull { it.number == 7 }?.bytes ?: return null
+        return XiaomiProtoParser.parseFields(result)
+            .firstOrNull { it.number == 2 && it.varint != null }
+            ?.varint
+    }
+
     data class PrepareReply(
         /** 0 = 可以上傳；其他值或 null 代表手錶拒絕或沒給狀態。 */
         val prepareStatus: Long?,
